@@ -8,13 +8,14 @@ use Hn\McpServer\Http\OAuthAuthorizeEndpoint;
 use Hn\McpServer\Service\OAuthService;
 use Hn\McpServer\Tests\Functional\AbstractFunctionalTest;
 use Psr\Http\Message\ResponseInterface;
+use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Http\ServerRequest;
 use TYPO3\CMS\Core\Http\Uri;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 
 /**
- * The consent screen has to let the user decide, which means naming what they are
- * deciding about and honouring a refusal.
+ * The consent screen grants access to the backend with one click, so it has to name
+ * what the user decides about, must not be clickable unseen, and has to honour a refusal.
  */
 class OAuthConsentScreenTest extends AbstractFunctionalTest
 {
@@ -79,6 +80,31 @@ class OAuthConsentScreenTest extends AbstractFunctionalTest
         self::assertStringContainsString('Access is handed to:</strong> client.example', $body);
     }
 
+    /**
+     * parse_url() reads the host of this URI as trusted.example, a browser treats
+     * the backslash as a path separator and goes to attacker.example. Registration
+     * refuses it; a client stored before that must not get a consent screen naming
+     * the wrong host.
+     */
+    public function testConsentScreenRefusesARedirectUriBrowsersReadDifferently(): void
+    {
+        $redirectUri = 'https://attacker.example\\@trusted.example/callback';
+        GeneralUtility::makeInstance(ConnectionPool::class)
+            ->getConnectionForTable('tx_mcpserver_oauth_clients')
+            ->update(
+                'tx_mcpserver_oauth_clients',
+                ['redirect_uris' => json_encode([$redirectUri])],
+                ['client_id' => $this->client['client_id']]
+            );
+
+        $response = $this->showConsentForm($redirectUri);
+        $body = (string)$response->getBody();
+
+        self::assertSame(400, $response->getStatusCode(), $body);
+        self::assertStringNotContainsString('Access is handed to', $body);
+        self::assertStringNotContainsString('csrf_token', $body);
+    }
+
     public function testConsentScreenNamesALoopbackDestinationAsLocal(): void
     {
         $this->client = $this->service->registerClient([
@@ -101,6 +127,7 @@ class OAuthConsentScreenTest extends AbstractFunctionalTest
         self::assertSame('DENY', $response->getHeaderLine('X-Frame-Options'));
         self::assertStringContainsString("frame-ancestors 'none'", $response->getHeaderLine('Content-Security-Policy'));
         self::assertSame('no-store', $response->getHeaderLine('Cache-Control'));
+        self::assertSame('no-referrer', $response->getHeaderLine('Referrer-Policy'));
     }
 
     /**

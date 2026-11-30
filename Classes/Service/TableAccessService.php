@@ -10,6 +10,7 @@ use Psr\EventDispatcher\EventDispatcherInterface;
 use TYPO3\CMS\Backend\Utility\BackendUtility;
 use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
 use TYPO3\CMS\Core\Configuration\ExtensionConfiguration;
+use TYPO3\CMS\Core\Database\Query\QueryHelper;
 use TYPO3\CMS\Core\Schema\Capability\TcaSchemaCapability;
 use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 use TYPO3\CMS\Core\Site\SiteFinder;
@@ -28,6 +29,8 @@ class TableAccessService implements SingletonInterface
     protected TcaSchemaFactory $tcaSchemaFactory;
     protected ?array $additionalReadOnlyTables = null;
     protected ?array $additionalStandaloneTables = null;
+    protected ?array $allowedTables = null;
+    protected ?array $excludedTables = null;
     protected ?int $cachedDefaultTSconfigPid = null;
 
     public function __construct()
@@ -81,6 +84,78 @@ class TableAccessService implements SingletonInterface
             $this->additionalStandaloneTables = GeneralUtility::trimExplode(',', (string)$config, true);
         }
         return $this->additionalStandaloneTables;
+    }
+
+    /**
+     * Get the table patterns the MCP tools are limited to. Empty means no limit.
+     * Configured via extension settings (allowedTables).
+     */
+    public function getAllowedTables(): array
+    {
+        if ($this->allowedTables === null) {
+            $this->allowedTables = $this->getTableListSetting('allowedTables');
+        }
+        return $this->allowedTables;
+    }
+
+    /**
+     * Get the table patterns the MCP tools never expose.
+     * Configured via extension settings (excludedTables).
+     */
+    public function getExcludedTables(): array
+    {
+        if ($this->excludedTables === null) {
+            $this->excludedTables = $this->getTableListSetting('excludedTables');
+        }
+        return $this->excludedTables;
+    }
+
+    /**
+     * Whether the extension settings allowedTables / excludedTables let the MCP
+     * tools expose this table. This applies on top of the backend user's
+     * permissions and to admins as well, so a site can keep tables with personal
+     * data (form submissions, leads, ...) out of reach of AI clients while the
+     * editors still work with them in the backend.
+     */
+    public function isTableExposedByConfiguration(string $table): bool
+    {
+        if ($this->matchesTablePatterns($table, $this->getExcludedTables())) {
+            return false;
+        }
+        $allowedTables = $this->getAllowedTables();
+        return $allowedTables === [] || $this->matchesTablePatterns($table, $allowedTables);
+    }
+
+    /**
+     * Read a comma-separated table list from the extension settings.
+     */
+    protected function getTableListSetting(string $setting): array
+    {
+        try {
+            $config = GeneralUtility::makeInstance(ExtensionConfiguration::class)
+                ->get('mcp_server', $setting);
+        } catch (\Exception) {
+            $config = '';
+        }
+        return GeneralUtility::trimExplode(',', (string)$config, true);
+    }
+
+    /**
+     * Whether a table matches one of the patterns: an exact table name, or a
+     * prefix followed by "*" (e.g. tx_powermail_domain_model_*).
+     */
+    protected function matchesTablePatterns(string $table, array $patterns): bool
+    {
+        foreach ($patterns as $pattern) {
+            if (str_ends_with($pattern, '*')) {
+                if (str_starts_with($table, substr($pattern, 0, -1))) {
+                    return true;
+                }
+            } elseif ($table === $pattern) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -180,6 +255,12 @@ class TableAccessService implements SingletonInterface
             return $info;
         }
         
+        // Check the allowedTables / excludedTables extension settings
+        if (!$this->isTableExposedByConfiguration($table)) {
+            $info['reasons'][] = 'Table is not exposed to MCP clients by the extension configuration (allowedTables / excludedTables)';
+            return $info;
+        }
+
         // Check if table is a truly restricted system table
         if ($this->isRestrictedSystemTable($table)) {
             $info['reasons'][] = 'Table is restricted for security or system integrity reasons';
@@ -317,7 +398,7 @@ class TableAccessService implements SingletonInterface
                     $fields[$field->getName()] = $field->getConfiguration();
                 }
             }
-        } elseif (!empty($type) && $schema->hasSubSchema($type)) {
+        } elseif ($type !== '' && $schema->hasSubSchema($type)) {
             $subSchema = $schema->getSubSchema($type);
 
             // Get fields from the sub-schema
@@ -328,13 +409,13 @@ class TableAccessService implements SingletonInterface
         } else {
             // No specific type or type doesn't exist - use main schema
             // Try to fall back to a reasonable default type
-            if (empty($type) && $schema->supportsSubSchema()) {
+            if ($type === '' && $schema->supportsSubSchema()) {
                 // Get the default type from TCA configuration
                 $tca = $GLOBALS['TCA'][$table] ?? [];
                 $defaultType = $tca['columns'][$schema->getSubSchemaTypeInformation()->getFieldName()]['config']['default'] ?? '';
                 
-                if (!empty($defaultType) && $schema->hasSubSchema($defaultType)) {
-                    $subSchema = $schema->getSubSchema($defaultType);
+                if ((string)$defaultType !== '' && $schema->hasSubSchema((string)$defaultType)) {
+                    $subSchema = $schema->getSubSchema((string)$defaultType);
                     foreach ($subSchema->getFields() as $field) {
                         $fieldName = $field->getName();
                         $fields[$fieldName] = $field->getConfiguration();
@@ -370,7 +451,7 @@ class TableAccessService implements SingletonInterface
 
         // Allow extensions to add, remove, or reconfigure fields
         $eventDispatcher = GeneralUtility::makeInstance(EventDispatcherInterface::class);
-        $event = $eventDispatcher->dispatch(new AfterSchemaLoadEvent($table, $type, $fields));
+        $event = $eventDispatcher->dispatch(new AfterSchemaLoadEvent($table, $type, $fields, $pid));
         $fields = $event->getFields();
 
         // Re-apply field-level access restrictions to any fields added by
@@ -721,15 +802,34 @@ class TableAccessService implements SingletonInterface
     }
 
     /**
-     * Check if a specific field can be accessed
-     *
-     * @param string $table Table name
-     * @param string $fieldName Field name
-     * @param string $type Record type (optional, for type-specific TSconfig)
-     * @param int|null $pid Page id for TSconfig context (null → first site root)
-     * @return bool
+     * Does the column hold a secret that must not be read back? TCA marks those
+     * as type=password (be_users.password, fe_users.password): the backend never
+     * shows the stored value, only an empty input to set a new one. The read
+     * tools treat it the same way - not returned, not filterable, not searched -
+     * while WriteTable can still set it.
      */
-    public function canAccessField(string $table, string $fieldName, string $type = '', ?int $pid = null): bool
+    public function isSecretField(string $table, string $fieldName): bool
+    {
+        return ($GLOBALS['TCA'][$table]['columns'][$fieldName]['config']['type'] ?? '') === 'password';
+    }
+
+    /**
+     * May the current user see this field at all? The part of canAccessField()
+     * that is about the user's rights - exclude fields, admin-only fields,
+     * relations into tables they have no access to - and not about how a form
+     * is arranged (record type, TCEFORM). ReadTable asks this for data it adds
+     * to a record outside the per-record field filter.
+     */
+    public function isFieldPermitted(string $table, string $fieldName): bool
+    {
+        return $this->getFieldPermissionDenialReason($table, $fieldName) === null;
+    }
+
+    /**
+     * Why the user's rights do not cover a field (see isFieldPermitted()), or null
+     * when they do. Phrased to complete "Field 'x' is not accessible: ...".
+     */
+    public function getFieldPermissionDenialReason(string $table, string $fieldName): ?string
     {
         $fieldConfig = $GLOBALS['TCA'][$table]['columns'][$fieldName] ?? [];
 
@@ -740,16 +840,68 @@ class TableAccessService implements SingletonInterface
         if ($fieldType === 'inline' || $fieldType === 'file') {
             $foreignTable = $fieldConfig['config']['foreign_table'] ?? '';
             if ($foreignTable && !$this->canAccessTable($foreignTable)) {
-                return false;
+                return sprintf("it relates to table '%s', which is not accessible", $foreignTable);
             }
+        }
+
+        // Fields the backend shows to admins only (pages.TSconfig, tsconfig_includes,
+        // editlock). They are no exclude fields, so non_exclude_fields cannot grant
+        // them, and DataHandler drops them for every non-admin
+        // (DataHandler::getExcludeListArray()). Offering them would make WriteTable
+        // report a change that is never stored.
+        if (($fieldConfig['displayCond'] ?? '') === 'HIDE_FOR_NON_ADMINS'
+            && !$this->getBackendUser()->isAdmin()
+        ) {
+            return 'only administrators may edit it';
         }
 
         // Check exclude fields
         if (!empty($fieldConfig['exclude'])) {
             $backendUser = $this->getBackendUser();
             if (!$backendUser->isAdmin() && !$backendUser->check('non_exclude_fields', $table . ':' . $fieldName)) {
-                return false;
+                return 'the backend user has no permission for it (not among the allowed exclude fields of its groups)';
             }
+        }
+
+        return null;
+    }
+
+    /**
+     * Check if a specific field can be accessed
+     *
+     * @param string $table Table name
+     * @param string $fieldName Field name
+     * @param string $type Record type (optional, for type-specific TSconfig)
+     * @param int|null $pid Page id for TSconfig context (null → first site root)
+     * @return bool
+     */
+    public function canAccessField(string $table, string $fieldName, string $type = '', ?int $pid = null): bool
+    {
+        return $this->getFieldAccessDenialReason($table, $fieldName, $type, $pid) === null;
+    }
+
+    /**
+     * Why a field is not accessible, or null when it is: the user's rights
+     * (getFieldPermissionDenialReason()) first, then TCEFORM. The reason completes
+     * the sentence "Field 'x' is not accessible: ..." and names where the
+     * restriction comes from, so the reader does not go looking in the wrong place.
+     *
+     * @param string $table Table name
+     * @param string $fieldName Field name
+     * @param string $type Record type (optional, for type-specific TSconfig)
+     * @param int|null $pid Page id for TSconfig context (null → first site root)
+     */
+    public function getFieldAccessDenialReason(string $table, string $fieldName, string $type = '', ?int $pid = null): ?string
+    {
+        $permissionDenialReason = $this->getFieldPermissionDenialReason($table, $fieldName);
+        if ($permissionDenialReason !== null) {
+            return $permissionDenialReason;
+        }
+
+        // Positional fields are set by the page module, which ignores TCEFORM.
+        // The user's rights above still apply. See isPositionalField().
+        if ($this->isPositionalField($table, $fieldName)) {
+            return null;
         }
 
         // Check TSconfig field visibility (applies to all users including admins).
@@ -758,21 +910,61 @@ class TableAccessService implements SingletonInterface
         // The record-type-specific TCEFORM (`types.<recordType>.disabled`) overrides the
         // global one, which lets installations disable a field globally and re-enable it
         // only for selected record types.
-        $TSconfig = BackendUtility::getPagesTSconfig($this->resolveTSconfigPid($pid));
+        $resolvedPid = $this->resolveTSconfigPid($pid);
+        $TSconfig = BackendUtility::getPagesTSconfig($resolvedPid);
         $fieldTSconfig = $TSconfig['TCEFORM.'][$table . '.'][$fieldName . '.'] ?? [];
 
         $fieldDisabled = '';
+        $setting = 'TCEFORM.' . $table . '.' . $fieldName . '.disabled';
         if ($type !== '' && isset($fieldTSconfig['types.'][$type . '.']['disabled'])) {
             $fieldDisabled = $fieldTSconfig['types.'][$type . '.']['disabled'];
+            $setting = 'TCEFORM.' . $table . '.' . $fieldName . '.types.' . $type . '.disabled';
         } elseif (isset($fieldTSconfig['disabled'])) {
             $fieldDisabled = $fieldTSconfig['disabled'];
         }
 
         if ($fieldDisabled === '1' || $fieldDisabled === 1 || $fieldDisabled === true) {
-            return false;
+            return sprintf('page TSconfig hides it from editors (%s = 1, effective on page %d)', $setting, $resolvedPid);
         }
 
-        return true;
+        return null;
+    }
+
+    /**
+     * Whether a field places a record instead of describing it, like the column
+     * (tt_content.colPos) of a content element.
+     *
+     * TCEFORM.<table>.<field>.disabled only hides a field in the edit form. The
+     * page module sets positional fields without that form: the new content
+     * element wizard passes colPos as a default value, drag and drop moves an
+     * element into another column. Sites hide the column select because editors
+     * place content in the page module (often there is just one column), not to
+     * forbid placing content. So these fields stay writable when the form hides
+     * them. Their values are still checked against the select items, which for
+     * colPos come from the page's backend layout.
+     *
+     * TYPO3 names the positional fields of a table in ctrl.copyAfterDuplFields:
+     * DataHandler copies them from the record that a copied record is placed
+     * after (tt_content: colPos, sys_language_uid). The language field is
+     * left out, it has its own handling (translate action, no language change on
+     * update). b13/container's tx_container_parent is positional as well, its
+     * drag and drop sets the field when an element moves into or out of a
+     * container.
+     */
+    public function isPositionalField(string $table, string $fieldName): bool
+    {
+        if (!isset($GLOBALS['TCA'][$table]['columns'][$fieldName])) {
+            return false;
+        }
+        $ctrl = $GLOBALS['TCA'][$table]['ctrl'] ?? [];
+        if ($fieldName === ($ctrl['languageField'] ?? null) || $fieldName === ($ctrl['transOrigPointerField'] ?? null)) {
+            return false;
+        }
+        if ($table === 'tt_content' && $fieldName === 'tx_container_parent') {
+            return true;
+        }
+        $positionalFields = GeneralUtility::trimExplode(',', (string)($ctrl['copyAfterDuplFields'] ?? ''), true);
+        return in_array($fieldName, $positionalFields, true);
     }
     
     
@@ -1214,21 +1406,18 @@ class TableAccessService implements SingletonInterface
             return [];
         }
         
-        $sortParts = GeneralUtility::trimExplode(',', $defaultSorting, true);
+        // Use the core parser: it strips a leading "ORDER BY", which TYPO3 accepts in default_sortby
         $sorting = [];
-        
-        foreach ($sortParts as $sortPart) {
-            $sortPart = trim($sortPart);
-            
-            // Extract field and direction
-            if (preg_match('/^(.*?)\s+(ASC|DESC)$/i', $sortPart, $matches)) {
-                $field = trim($matches[1]);
-                $direction = strtoupper($matches[2]);
-                $sorting[] = ['field' => $field, 'direction' => $direction];
-            } else {
-                // Default to ASC if no direction specified
-                $sorting[] = ['field' => $sortPart, 'direction' => 'ASC'];
+        foreach (QueryHelper::parseOrderBy($defaultSorting) as [$field, $direction]) {
+            if ($field === null || $field === '') {
+                continue;
             }
+            $direction = strtoupper((string)$direction);
+            $sorting[] = [
+                'field' => $field,
+                // Default to ASC if no (valid) direction specified
+                'direction' => $direction === 'DESC' ? 'DESC' : 'ASC',
+            ];
         }
         
         return $sorting;
@@ -1386,16 +1575,6 @@ class TableAccessService implements SingletonInterface
             }
         }
 
-        // Validate required fields
-        if (!empty($config['required']) || !empty($config['eval'])) {
-            $evalRules = GeneralUtility::trimExplode(',', $config['eval'] ?? '', true);
-            if (!empty($config['required']) || in_array('required', $evalRules)) {
-                if ($value === null || $value === '' || (is_array($value) && empty($value))) {
-                    return "Field '{$fieldName}' is required";
-                }
-            }
-        }
-
         return null;
     }
     
@@ -1409,9 +1588,18 @@ class TableAccessService implements SingletonInterface
     
     /**
      * Translate a TCA label using TYPO3's language system
+     *
+     * Handles `LLL:` references and, since TYPO3 14, label references in the
+     * short translation domain syntax (e.g. `frontend.db.tt_content:bodytext`,
+     * `core.form.tabs:general`). Any other string is a constant label and is
+     * returned unchanged.
      */
     public static function translateLabel(string $label): string
     {
+        if (self::isLabelDomainReference($label)) {
+            return self::translateLabelReference($label);
+        }
+
         if (strpos($label, 'LLL:') === 0) {
             // Check if language service is available, initialize if not
             if (!isset($GLOBALS['LANG'])) {
@@ -1459,5 +1647,39 @@ class TableAccessService implements SingletonInterface
         }
         
         return $label;
+    }
+
+    /**
+     * Whether the label uses the TYPO3 14 translation domain syntax
+     * `<extension>.<resource>:<key>`. The domain part follows the core's
+     * TranslationDomainResolver::isValidDomainName(), so plain labels and
+     * values such as `uid_local:type` are not mistaken for references.
+     */
+    private static function isLabelDomainReference(string $label): bool
+    {
+        return (bool)preg_match('/^[a-z0-9_]+(\.[a-z0-9_]+)+:\S+$/', $label);
+    }
+
+    /**
+     * Resolve a label reference without `LLL:` prefix (TYPO3 14 translation
+     * domain syntax, e.g. `frontend.db.tt_content:bodytext`).
+     *
+     * LanguageService::sL() resolves these on TYPO3 14 and returns the input
+     * unchanged when nothing is found. TYPO3 13 does not know the syntax and
+     * returns the input unchanged as well.
+     */
+    private static function translateLabelReference(string $label): string
+    {
+        try {
+            if (!isset($GLOBALS['LANG'])) {
+                $GLOBALS['LANG'] = \TYPO3\CMS\Core\Utility\GeneralUtility::makeInstance(\TYPO3\CMS\Core\Localization\LanguageServiceFactory::class)
+                    ->create('default');
+            }
+            $translated = (string)$GLOBALS['LANG']->sL($label);
+        } catch (\Throwable) {
+            return $label;
+        }
+
+        return $translated !== '' ? $translated : $label;
     }
 }

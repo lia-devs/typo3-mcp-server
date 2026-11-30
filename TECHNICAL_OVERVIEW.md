@@ -216,7 +216,7 @@ Here are practical examples of how the MCP Server enables AI-powered content man
 // or
 {"tool": "ReadTable", "params": {
   "table": "pages",
-  "where": "doktype = 254",
+  "where": [{"field": "doktype", "operator": "=", "value": 254}],
   "limit": 10
 }}
 
@@ -278,6 +278,15 @@ The `GetPage` tool intelligently handles various URL formats:
 - **Multi-language**: Detects language from URL
 - **Domain validation**: Ensures URLs match configured sites
 - **Fallback strategies**: Router → slug lookup → ID
+
+### Record URLs and Preview Links
+
+Pages, content elements and every record type with a `TCEMAIN.preview.<table>` Page TSconfig
+(the configuration behind the backend "View" button, e.g. for news) carry a `frontend_url`.
+Records with unpublished changes additionally carry a `preview_url`: a temporary, login-free
+workspace preview link that shows the draft. `WriteTable` returns it right after an edit,
+`GetPage` and `GetPageTree` show both for pages. Details, token handling and cost:
+[Record URLs](Documentation/Architecture/RecordUrls.md).
 
 ### Relation Handling
 
@@ -342,6 +351,18 @@ The MCP Server respects all TYPO3 permissions:
 - **Field permissions**: Exclude fields work
 - **Record permissions**: Custom access checks
 - **Workspace permissions**: Automatic workspace selection
+
+Fields hidden by `TCEFORM.<table>.<field>.disabled` are hidden from the tools as well, and a write
+names the reason ("Field 'layout' is not accessible: page TSconfig hides it from editors (...)").
+Positional fields are the exception: the fields in `ctrl.copyAfterDuplFields` (tt_content `colPos`;
+the language field has its own handling) and b13/container's `tx_container_parent`. The page module
+sets them without the edit form (new content element wizard, drag and drop), so sites that hide the
+column select still place content in columns. Their values are checked against the select items
+(the columns of the page's backend layout). Whenever an element is placed (create, new column, move to another
+page, where it keeps its column, or out of a container) that column must exist on the page and pass
+`mod.SHARED.colPos_list`. Children of b13/container elements are the exception: their column must be one of
+their container's grid, and the page layout and `colPos_list` do not apply. A `position` of `after:N` /
+`before:N` places the record on N's page, whatever `pid` says, so all checks of the write run for that page.
 
 ## What's Not Yet Implemented
 
