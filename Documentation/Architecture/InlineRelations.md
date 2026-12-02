@@ -64,10 +64,23 @@ The value is the complete list of children; the array order is the display order
   written record an integer is the uid of an existing child, short for `['uid' => N]`.
   Relations nested inside an embedded child take objects only.
 - A new file reference without `uid_local` is rejected instead of being written without a file.
+- New children get the pid the backend form would give them (`TcaInline::addInlineFirstPid()`,
+  see `WriteTableTool::resolveInlineChildPid()`): children of a page are stored on that page
+  itself (its live uid), children of any other record on the record's pid. If that page is a
+  translation, the default-language page is used instead. Nested children inherit the same pid. Page TSconfig
+  and permissions of a child are resolved from this pid, and so is the required-field check
+  of a page's children (`resolveInlineChildValidationPid()`): `TCAdefaults` and `TCEFORM` of
+  the page itself apply, not those of its parent page.
+- The record's pid is read with its workspace overlay. A record moved in the workspace keeps
+  its old page in the live row; the move pointer holds the new one. Children stored on the old
+  page would be deleted with it, and publishing fails once that page is gone ("not assigned to
+  a valid page").
 - Required fields of each child are checked like those of a record of its own
-  (`validateEmbeddedChildRequiredFields()`): a new child like a create, an existing
+  (`validateEmbeddedChildren()`): a new child like a create, an existing
   one like an update of the fields it sends. DataHandler would drop an empty required
-  value of a child without an error, and the write would report success.
+  value of a child without an error, and the write would report success. Date/time
+  values of children are converted there too, so an invalid date is rejected before
+  the parent is saved or any child is deleted.
 
 ### Why it takes several steps
 
