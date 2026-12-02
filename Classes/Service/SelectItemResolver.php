@@ -5,7 +5,8 @@ declare(strict_types=1);
 namespace Hn\McpServer\Service;
 
 use TYPO3\CMS\Backend\Form\FormDataCompiler;
-use TYPO3\CMS\Backend\Form\FormDataGroup\TcaDatabaseRecord;
+use TYPO3\CMS\Backend\Form\FormDataGroup\OrderedProviderList;
+use TYPO3\CMS\Backend\Form\FormDataProvider\TcaInputPlaceholders;
 use TYPO3\CMS\Core\Http\NormalizedParams;
 use TYPO3\CMS\Core\Http\ServerRequest;
 use TYPO3\CMS\Core\Site\SiteFinder;
@@ -39,9 +40,12 @@ class SelectItemResolver
      *                      For updates: merge existing DB record with submitted data.
      *                      For creates: submitted data with pid.
      *                      For schema display: empty array (pid defaults to 0).
+     * @param int|null $existingUid Uid of the stored record the values belong to: the form
+     *                      is then compiled as when editing that record (command "edit"), so
+     *                      an itemsProcFunc sees its uid. Null compiles a new record.
      * @return array|null Array with 'values' and 'labels' keys, or null on failure
      */
-    public function resolveSelectItems(string $table, string $field, array $record = []): ?array
+    public function resolveSelectItems(string $table, string $field, array $record = [], ?int $existingUid = null): ?array
     {
         if (empty($table) || empty($field)) {
             return null;
@@ -53,7 +57,7 @@ class SelectItemResolver
         }
 
         try {
-            $formData = $this->compileFormData($table, $record);
+            $formData = $this->compileFormData($table, $record, $existingUid);
         } catch (\Throwable $e) {
             // FormDataCompiler can fail for various reasons (missing DB records, etc.)
             // Return null to signal callers to use their fallback logic
@@ -62,6 +66,16 @@ class SelectItemResolver
 
         $items = $formData['processedTca']['columns'][$field]['config']['items'] ?? null;
         if (!is_array($items)) {
+            // The form was to show the field but dropped it: FormEngine may remove
+            // a select without selectable items (TcaColumnsRemoveEmptyRelations in
+            // TYPO3 14.3).
+            // That is an empty item list, not a failure to resolve, e.g. the colPos
+            // of a b13/container child whose column the container grid lacks.
+            if (in_array($field, $formData['columnsToProcess'] ?? [], true)
+                && !isset($formData['processedTca']['columns'][$field])
+            ) {
+                return ['values' => [], 'labels' => []];
+            }
             return null;
         }
 
@@ -82,18 +96,22 @@ class SelectItemResolver
      *
      * @param string $table Table name
      * @param array $record Record context for databaseRow and pid resolution
+     * @param int|null $existingUid Stored record to compile an "edit" form for, see resolveSelectItems()
      * @return array The compiled form data
      */
-    private function compileFormData(string $table, array $record): array
+    private function compileFormData(string $table, array $record, ?int $existingUid = null): array
     {
         $pid = (int)($record['pid'] ?? 0);
         $rowValues = $this->extractRowValues($table, $record);
+        if ($existingUid !== null && $existingUid <= 0) {
+            throw new \InvalidArgumentException('An existing record needs a uid', 1764460800);
+        }
 
         // The cache must key on the full record context, not just table:pid:
         // itemsProcFunc results can differ for two records on the same page
         // (e.g. depending on tx_container_parent or CType), so a table:pid key
         // would hand back a stale item list for a different record.
-        $cacheKey = $table . ':' . $pid . ':' . md5(serialize($rowValues));
+        $cacheKey = $table . ':' . $pid . ':' . ($existingUid ?? 'new') . ':' . md5(serialize($rowValues));
 
         if (isset($this->cache[$cacheKey])) {
             return $this->cache[$cacheKey];
@@ -101,7 +119,17 @@ class SelectItemResolver
 
         $request = $this->createMinimalServerRequest($pid);
 
-        $formDataGroup = GeneralUtility::makeInstance(TcaDatabaseRecord::class);
+        // The regular record pipeline, minus TcaInputPlaceholders: placeholder
+        // values are irrelevant for select items, and resolving them on a blank
+        // "new" record can fail. sys_file_metadata.title has the placeholder
+        // __row|file|name; the core drops the empty "file" relation from the
+        // processed TCA and then casts its array value to a string ("Array to
+        // string conversion"). TcaColumnsProcessPlaceholders stays active, so the
+        // columns the active type's placeholders reference are still processed.
+        $providers = $GLOBALS['TYPO3_CONF_VARS']['SYS']['formEngine']['formDataGroup']['tcaDatabaseRecord'];
+        $providers[TcaInputPlaceholders::class]['disabled'] = true;
+        $formDataGroup = GeneralUtility::makeInstance(OrderedProviderList::class);
+        $formDataGroup->setProviderList($providers);
         $formDataCompiler = GeneralUtility::makeInstance(FormDataCompiler::class);
 
         $input = [
@@ -114,6 +142,14 @@ class SelectItemResolver
             // makes this a plain blank "new" record exactly as before.
             'defaultValues' => $rowValues === [] ? [] : [$table => $rowValues],
         ];
+        if ($existingUid !== null) {
+            // Edit the stored record with the given values: DatabaseEditRow keeps a
+            // databaseRow that is already set instead of loading it again.
+            $input['vanillaUid'] = $existingUid;
+            $input['command'] = 'edit';
+            $input['databaseRow'] = ['uid' => $existingUid, 'pid' => $pid] + $rowValues;
+            unset($input['defaultValues']);
+        }
 
         // Because we seed the record's own field values (above), FormEngine would
         // otherwise echo any seeded select value back as a "[ invalid value ]"

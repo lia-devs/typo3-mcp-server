@@ -17,6 +17,7 @@ use TYPO3\CMS\Core\Utility\GeneralUtility;
 class OAuthTokenEndpoint
 {
     use CorsHeadersTrait;
+    use ServerErrorLoggingTrait;
 
     public function __invoke(ServerRequestInterface $request): ResponseInterface
     {
@@ -48,6 +49,14 @@ class OAuthTokenEndpoint
             if ($basicAuth !== null) {
                 $clientId = $basicAuth['client_id'];
                 $clientSecret = $basicAuth['client_secret'];
+            }
+
+            // Every parameter is a single string. PHP turns "code[]=x" into an
+            // array, which would otherwise surface as a TypeError further down.
+            foreach ([$grantType, $code, $refreshToken, $clientId, $clientSecret, $codeVerifier, $redirectUri] as $value) {
+                if ($value !== null && !is_string($value)) {
+                    return $this->createErrorResponse($request, 'invalid_request', 'Parameters must be strings');
+                }
             }
 
             // Validate required parameters
@@ -86,6 +95,16 @@ class OAuthTokenEndpoint
                 }
             }
 
+            // After the exchange, which just recorded this client's activity:
+            // the stale-client cleanup can never remove the client it serves.
+            // Maintenance must not cost the client its token: the code is consumed
+            // or the refresh token rotated at this point.
+            try {
+                $oauthService->cleanupExpiredOccasionally();
+            } catch (\Throwable $e) {
+                $this->logServerError('OAuth cleanup failed', $e);
+            }
+
             // Return token response
             $stream = new Stream('php://temp', 'rw');
             $stream->write(json_encode($tokenData));
@@ -105,7 +124,11 @@ class OAuthTokenEndpoint
             return $this->addCorsHeaders($response, $request);
 
         } catch (\Throwable $e) {
-            return $this->createErrorResponse($request, 'server_error', $e->getMessage(), 500);
+            // The endpoint is reachable without authentication, and exception
+            // messages carry internals (file paths, SQL, table names). They
+            // belong in the log, the caller gets a generic answer.
+            $this->logServerError('OAuth token request failed', $e);
+            return $this->createErrorResponse($request, 'server_error', 'The token request could not be processed.', 500);
         }
     }
 
