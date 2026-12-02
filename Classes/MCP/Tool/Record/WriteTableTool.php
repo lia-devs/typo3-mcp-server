@@ -1689,7 +1689,9 @@ class WriteTableTool extends AbstractRecordTool
             }
         }
 
-        if ($table === 'tt_content') {
+        // A child written through its parent's inline field is linked to the parent in
+        // the same write, after this validation: it is an inline child, not page content.
+        if ($table === 'tt_content' && !isset($this->independentChildParentFieldConfigs['tt_content'])) {
             $columnError = $this->validateColumnPlacement($data, $action, $mergedRecord, $currentRecord, $newRecordRow, (int)$effectivePid);
             if ($columnError !== null) {
                 return $columnError;
