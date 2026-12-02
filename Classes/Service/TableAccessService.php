@@ -1328,42 +1328,6 @@ class TableAccessService implements SingletonInterface
     }
     
     /**
-     * Check if a field is a date field
-     */
-    public function isDateField(string $table, string $fieldName): bool
-    {
-        // Common date fields in TYPO3
-        $commonDateFields = ['tstamp', 'crdate', 'starttime', 'endtime', 'lastlogin', 'date'];
-        
-        if (in_array($fieldName, $commonDateFields)) {
-            return true;
-        }
-        
-        // Check TCA eval for date/datetime/time
-        $fieldConfig = $this->getFieldConfig($table, $fieldName);
-        if (!$fieldConfig) {
-            return false;
-        }
-        
-        $config = $fieldConfig['config'] ?? [];
-        
-        // Check eval rules
-        if (!empty($config['eval'])) {
-            $evalRules = GeneralUtility::trimExplode(',', $config['eval'], true);
-            if (in_array('date', $evalRules) || in_array('datetime', $evalRules) || in_array('time', $evalRules)) {
-                return true;
-            }
-        }
-        
-        // Check renderType for inputDateTime
-        if (($config['renderType'] ?? '') === 'inputDateTime') {
-            return true;
-        }
-        
-        return false;
-    }
-    
-    /**
      * Check if a field is a FlexForm field
      */
     public function isFlexFormField(string $table, string $fieldName): bool
@@ -1545,6 +1509,17 @@ class TableAccessService implements SingletonInterface
         $config = $fieldConfig['config'] ?? [];
         $fieldType = $config['type'] ?? '';
 
+        // Fields that store a single scalar: an array would end up as the string
+        // "Array" in DataHandler (with a PHP warning), so name the problem instead.
+        // A FlexForm stored in a plain text column (recognised by its name) is
+        // written as an array of settings and converted to XML afterwards.
+        if (is_array($value)
+            && in_array($fieldType, ['input', 'text', 'email', 'link', 'slug', 'color', 'number', 'datetime', 'password', 'uuid', 'country', 'radio'], true)
+            && !$this->isFlexFormField($table, $fieldName)
+        ) {
+            return "Field '{$fieldName}' expects a single value, not a list";
+        }
+
         // Check max length for string fields
         if (in_array($fieldType, ['input', 'text', 'email', 'link', 'slug', 'color']) && is_string($value)) {
             $maxLength = $config['max'] ?? 0;
@@ -1555,17 +1530,25 @@ class TableAccessService implements SingletonInterface
 
         // Validate select fields (all sources: static, foreign_table, itemsProcFunc, TSconfig)
         if ($fieldType === 'select') {
+            // Handle multiple values: arrays (multi-select), comma-separated strings, or single values
+            if (is_array($value)) {
+                $values = $value;
+            } elseif (is_string($value)) {
+                $values = GeneralUtility::trimExplode(',', $value, true);
+            } else {
+                $values = [$value];
+            }
+
+            // The shape is checked even when no items resolve: a nested value such
+            // as [{"uid": 3}] instead of [3] would otherwise be cast to "Array".
+            foreach ($values as $val) {
+                if (!is_scalar($val) && $val !== null) {
+                    return "Field '{$fieldName}' expects a list of plain values (e.g. [1, 2]), but got a nested value: " . json_encode($val);
+                }
+            }
+
             $allowedValues = $this->getSelectFieldAllowedValues($table, $fieldName, $record);
             if ($allowedValues !== null) {
-                // Handle multiple values: arrays (multi-select), comma-separated strings, or single values
-                if (is_array($value)) {
-                    $values = $value;
-                } elseif (is_string($value)) {
-                    $values = GeneralUtility::trimExplode(',', $value, true);
-                } else {
-                    $values = [$value];
-                }
-
                 foreach ($values as $val) {
                     if (!in_array((string)$val, $allowedValues, true)) {
                         $allowedList = implode(', ', array_map(function($v) { return "'{$v}'"; }, $allowedValues));

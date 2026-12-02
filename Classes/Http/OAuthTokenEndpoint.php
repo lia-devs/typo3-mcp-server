@@ -95,6 +95,16 @@ class OAuthTokenEndpoint
                 }
             }
 
+            // After the exchange, which just recorded this client's activity:
+            // the stale-client cleanup can never remove the client it serves.
+            // Maintenance must not cost the client its token: the code is consumed
+            // or the refresh token rotated at this point.
+            try {
+                $oauthService->cleanupExpiredOccasionally();
+            } catch (\Throwable $e) {
+                $this->logServerError('OAuth cleanup failed', $e);
+            }
+
             // Return token response
             $stream = new Stream('php://temp', 'rw');
             $stream->write(json_encode($tokenData));

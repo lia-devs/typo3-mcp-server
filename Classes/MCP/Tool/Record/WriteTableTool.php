@@ -10,6 +10,7 @@ use Hn\McpServer\Event\BeforeRecordWriteEvent;
 use Hn\McpServer\Exception\DatabaseException;
 use Hn\McpServer\Exception\ValidationException;
 use Hn\McpServer\Service\CropVariantService;
+use Hn\McpServer\Service\DateTimeFieldService;
 use Hn\McpServer\Service\InlineFieldConfigService;
 use Hn\McpServer\Service\DisplayConditionService;
 use Hn\McpServer\Service\InlineParentService;
@@ -146,6 +147,7 @@ class WriteTableTool extends AbstractRecordTool
                             'on "update" setting "pid" moves the record to that page (combine with "position" to control where on the new page it lands; e.g. data: {"pid": 1} moves the record to page 1). ' .
                             ($hasMultipleLanguages ? 'Language fields (sys_language_uid) accept ISO codes like "de", "fr" instead of numeric IDs. ' .
                                 '"update" never changes the language of a record; to translate a record use "translate", which creates a linked translation. ' : '') .
+                            'Date and time fields take ISO 8601 values like ReadTable returns them, e.g. "2026-11-27T14:30:00+01:00", "2026-11-27 14:30" (without an offset the time is local time in the server timezone ' . date_default_timezone_get() . ', as entered in the backend form), "2026-11-27" for date fields and "14:30" for time fields. ' .
                             'Inline relations are arrays. For independent tables (e.g. content_elements → tt_content) each item is a UID to link, ' .
                             '{"uid": <existing>, ...} to link and patch it, or record data to create a new linked record — nested inline fields included. ' .
                             'File fields (image, media, assets) take sys_file UIDs [3, 4] or objects [{"uid_local": 3, "title": "...", "alternative": "..."}]. ' .
@@ -666,7 +668,8 @@ class WriteTableTool extends AbstractRecordTool
         $embeddedRelations = [];
         if (!empty($inlineRelations)) {
             $childDataMap = [];
-            $relations = $this->processInlineRelations($childDataMap, $table, $parentUid, $pid, $inlineRelations);
+            $childPid = $this->resolveInlineChildPid($table, $parentUid);
+            $relations = $this->processInlineRelations($childDataMap, $table, $parentUid, $childPid, $inlineRelations);
             $childCounts = $relations['counts'];
             $embeddedRelations = $relations['embedded'];
 
@@ -766,7 +769,7 @@ class WriteTableTool extends AbstractRecordTool
 
         // For translation records, add l10n_state overrides so DataHandler treats
         // explicitly updated fields as "custom" (not synced from parent)
-        $data = $this->ensureL10nStateForTranslation($table, $uid, $data);
+        $data = $this->ensureL10nStateForTranslation($table, $uid, $data, array_keys($inlineRelations));
 
         // Resolve the live UID to workspace UID (once, used throughout)
         $workspaceUid = $this->resolveToWorkspaceUid($table, $uid);
@@ -798,12 +801,10 @@ class WriteTableTool extends AbstractRecordTool
         $childCounts = [];
         $embeddedRelations = [];
         if (!empty($inlineRelations)) {
-            // Get record's pid for creating new inline records
-            $record = BackendUtility::getRecord($table, $workspaceUid, 'pid');
-            $pid = $record['pid'] ?? 0;
-            
+            $childPid = $this->resolveInlineChildPid($table, $workspaceUid);
+
             $childDataMap = [];
-            $relations = $this->processInlineRelations($childDataMap, $table, $workspaceUid, $pid, $inlineRelations, $uid);
+            $relations = $this->processInlineRelations($childDataMap, $table, $workspaceUid, $childPid, $inlineRelations, $uid);
             $embeddedRelations = $relations['embedded'];
             $childCounts = $relations['counts'];
 
@@ -1616,6 +1617,7 @@ class WriteTableTool extends AbstractRecordTool
         $recordType = $this->resolveRecordType($table, $data, $currentRecord, $newRecordRow);
 
         // Validate and convert field values
+        $dateTimeService = GeneralUtility::makeInstance(DateTimeFieldService::class);
         foreach ($data as $fieldName => $value) {
             $fieldConfig = $this->tableAccessService->getFieldConfig($table, $fieldName);
             if (!$fieldConfig) {
@@ -1638,21 +1640,16 @@ class WriteTableTool extends AbstractRecordTool
                 }
                 return $validationError;
             }
-
-            // Handle date/time fields - convert ISO 8601 to timestamp for TYPO3
-            if (!empty($fieldConfig['config']['eval'])) {
-                $evalRules = GeneralUtility::trimExplode(',', $fieldConfig['config']['eval'], true);
-                if (array_intersect(['date', 'datetime', 'time'], $evalRules)) {
-                    if (is_string($value) && preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/', $value)) {
-                        try {
-                            $dateTime = new \DateTime($value);
-                            $data[$fieldName] = $dateTime->getTimestamp();
-                        } catch (\Exception $e) {
-                            // Log the error but let DataHandler handle the invalid date
-                            $this->logException($e, 'parsing date value');
-                        }
-                    }
+            
+            // Date/time fields: hand DataHandler the value it stores as is (timestamp,
+            // seconds since midnight or native local DB string). An ISO string would be
+            // shifted by the server's UTC offset in TYPO3 13 (see DateTimeFieldService).
+            if ($dateTimeService->getSettingsFromConfig($fieldConfig['config'] ?? []) !== null) {
+                $dateTimeError = $this->convertDateTimeFields($table, $data, [$fieldName]);
+                if ($dateTimeError !== null) {
+                    return $dateTimeError;
                 }
+                continue;
             }
             
             // Validate inline/file field type
@@ -1667,10 +1664,10 @@ class WriteTableTool extends AbstractRecordTool
                 // of their own before anything is written.
                 $foreignTable = (string)($fieldConfig['config']['foreign_table'] ?? '');
                 if ($this->tableAccessService->isEmbeddedChildTable($foreignTable)) {
-                    $validationError = $this->validateEmbeddedChildRequiredFields(
+                    $validationError = $this->validateEmbeddedChildren(
                         $foreignTable,
                         $data[$fieldName],
-                        $effectivePid,
+                        $this->resolveInlineChildValidationPid($table, $action, $uid, $effectivePid),
                         $this->getInlineOwnershipFields($fieldConfig['config'], $table)
                     );
                     if ($validationError !== null) {
@@ -2294,7 +2291,9 @@ class WriteTableTool extends AbstractRecordTool
      * Check the required fields of embedded inline children (and their own embedded
      * children) the way validateRequiredFields() checks a top-level record: a new child
      * like a create, an existing child ({"uid": N, ...}) like an update of the fields it
-     * sends. Defaults filled for a new child are written back into $children.
+     * sends. Defaults filled for a new child are written back into $children, and so are
+     * date/time values converted to their stored form. Nothing is written before this
+     * passes: the children are processed after the parent is saved, without a transaction.
      *
      * @param array $children The child records as sent for the inline field
      * @param int $pid Page the children live on
@@ -2302,7 +2301,7 @@ class WriteTableTool extends AbstractRecordTool
      *        child (foreign_match_fields, foreign_table_field); they count as filled
      * @return string|null Error message naming the item, null if all children are valid
      */
-    protected function validateEmbeddedChildRequiredFields(string $childTable, array &$children, int $pid, array $relationValues = []): ?string
+    protected function validateEmbeddedChildren(string $childTable, array &$children, int $pid, array $relationValues = []): ?string
     {
         foreach ($children as $index => &$childData) {
             if (!is_array($childData)) {
@@ -2312,6 +2311,14 @@ class WriteTableTool extends AbstractRecordTool
             $childUid = (isset($childData['uid']) && is_numeric($childData['uid']) && (int)$childData['uid'] > 0)
                 ? (int)$childData['uid']
                 : null;
+            // Name the item the way the caller sent it: its array index and live uid.
+            $item = sprintf('item at index %d (%s)', $index, $childUid !== null ? "uid {$childUid}" : 'new record');
+
+            $dateTimeError = $this->convertDateTimeFields($childTable, $childData);
+            if ($dateTimeError !== null) {
+                return "{$item}: {$dateTimeError}";
+            }
+
             $fields = $childData;
             unset($fields['uid']);
             // A new child gets the relation's own values on insert, overriding what was sent.
@@ -2350,8 +2357,6 @@ class WriteTableTool extends AbstractRecordTool
                 $newRecordRow,
                 $pid
             );
-            // Name the item the way the caller sent it: its array index and live uid.
-            $item = sprintf('item at index %d (%s)', $index, $childUid !== null ? "uid {$childUid}" : 'new record');
             if ($error !== null) {
                 return "{$item}: {$error}";
             }
@@ -2373,7 +2378,7 @@ class WriteTableTool extends AbstractRecordTool
                 }
                 // Nested children only get foreign_match_fields (see resolveNestedEmbeddedRelations()).
                 $nestedMatchFields = is_array($nestedConfig['foreign_match_fields'] ?? null) ? $nestedConfig['foreign_match_fields'] : [];
-                $nestedError = $this->validateEmbeddedChildRequiredFields($nestedTable, $nestedValue, $pid, $nestedMatchFields);
+                $nestedError = $this->validateEmbeddedChildren($nestedTable, $nestedValue, $pid, $nestedMatchFields);
                 if ($nestedError !== null) {
                     return "{$item}, field '{$nestedField}', {$nestedError}";
                 }
@@ -2388,6 +2393,35 @@ class WriteTableTool extends AbstractRecordTool
             }
         }
         unset($childData);
+
+        return null;
+    }
+
+    /**
+     * Convert the date/time values of a record to the value DataHandler stores as is
+     * (timestamp, seconds since midnight or native local DB string). An ISO string
+     * would be shifted by the server's UTC offset in TYPO3 13 (see DateTimeFieldService).
+     *
+     * @param array<string, mixed> $fields Record data, converted in place
+     * @param list<string>|null $fieldNames Only these fields; null for all
+     * @return string|null Error message for the first value that is no date, null if all are valid
+     */
+    protected function convertDateTimeFields(string $table, array &$fields, ?array $fieldNames = null): ?string
+    {
+        $dateTimeService = GeneralUtility::makeInstance(DateTimeFieldService::class);
+        foreach ($fieldNames ?? array_keys($fields) as $fieldName) {
+            $settings = $dateTimeService->getSettingsFromConfig(
+                $this->tableAccessService->getFieldConfig($table, (string)$fieldName)['config'] ?? []
+            );
+            if ($settings === null || !array_key_exists($fieldName, $fields)) {
+                continue;
+            }
+            try {
+                $fields[$fieldName] = $dateTimeService->convertForStorage($fields[$fieldName], $settings);
+            } catch (\InvalidArgumentException $e) {
+                return "Field '{$fieldName}' expects " . $e->getMessage() . ', got ' . json_encode($fields[$fieldName]);
+            }
+        }
 
         return null;
     }
@@ -2433,6 +2467,14 @@ class WriteTableTool extends AbstractRecordTool
     {
         if ($value === null || $value === false || $value === [] || $value === '') {
             return 0;
+        }
+
+        // 0 is "no date" in a non-nullable date/time column, but a value (e.g. midnight
+        // of a time field) in a nullable one, where NULL is "no date"
+        $dateTimeService = GeneralUtility::makeInstance(DateTimeFieldService::class);
+        $dateTimeSettings = $dateTimeService->getSettingsFromConfig($config);
+        if ($dateTimeSettings !== null && is_scalar($value)) {
+            return $dateTimeService->isEmptyValue($value, $dateTimeSettings) ? 0 : 1;
         }
 
         if ($this->isRelationField($config)) {
@@ -2526,13 +2568,33 @@ class WriteTableTool extends AbstractRecordTool
         if (in_array($config['type'] ?? '', ['inline', 'file'], true)) {
             return null;
         }
-        $value = $newRecordRow[$fieldName] ?? null;
+        $value = $this->normalizeDateTimeDefault($config, $newRecordRow[$fieldName] ?? null);
         if (is_scalar($value) && $this->countFieldItems($config, $value) > 0) {
             return $value;
         }
-        $default = $config['default'] ?? null;
+        $default = $this->normalizeDateTimeDefault($config, $config['default'] ?? null);
 
         return is_scalar($default) ? $default : null;
+    }
+
+    /**
+     * The row of a new record carries the caller's own values as sent (e.g. "00:00"),
+     * not converted like $data. Convert a date/time value to its stored form, so a
+     * value that is empty when stored (midnight in a non-nullable time field) does not
+     * count as filled, and DataHandler never gets an unconverted string.
+     */
+    protected function normalizeDateTimeDefault(array $config, mixed $value): mixed
+    {
+        $dateTimeService = GeneralUtility::makeInstance(DateTimeFieldService::class);
+        $settings = $dateTimeService->getSettingsFromConfig($config);
+        if ($settings === null || !is_scalar($value)) {
+            return $value;
+        }
+        try {
+            return $dateTimeService->convertForStorage($value, $settings);
+        } catch (\InvalidArgumentException) {
+            return null;
+        }
     }
     
     
@@ -2590,6 +2652,59 @@ class WriteTableTool extends AbstractRecordTool
             }
         }
         return $parents;
+    }
+
+    /**
+     * The page whose TSconfig the required-field check of embedded children has to
+     * use: the one the children are stored on (resolveInlineChildPid()), because
+     * TCAdefaults and TCEFORM of that page are what the backend form applies to them.
+     *
+     * Only an existing page stores its children somewhere else than its own pid. A
+     * page being created has no uid and no stored TSconfig yet; the backend form
+     * resolves the configuration of a new page at its parent page as well. Any other record shares its pid
+     * with its children, and $effectivePid already is the pid after a move.
+     */
+    protected function resolveInlineChildValidationPid(string $table, string $action, ?int $uid, int $effectivePid): int
+    {
+        if ($table !== 'pages' || $action === 'create' || $uid === null) {
+            return $effectivePid;
+        }
+
+        return $this->resolveInlineChildPid($table, $uid);
+    }
+
+    /**
+     * The pid new inline children of a record are stored on, as the backend form
+     * does it (TcaInline::addInlineFirstPid()): children of a page live on that
+     * page itself, children of any other record share the record's pid. If that
+     * page is a translation, the default-language page is used instead. Children
+     * always reference the live page uid, never a workspace version.
+     *
+     * The record's pid is read with its workspace overlay: a record moved in the
+     * workspace has its new page in the move pointer, while the live row still
+     * names the page it was moved away from. Children stored there would vanish
+     * with that page.
+     */
+    protected function resolveInlineChildPid(string $parentTable, int $parentUid): int
+    {
+        if ($parentTable === 'pages') {
+            $childPid = (int)(BackendUtility::getLiveVersionIdOfRecord('pages', $parentUid) ?? $parentUid);
+        } else {
+            $parentRecord = BackendUtility::getRecordWSOL($parentTable, $parentUid, 'pid');
+            if (!is_array($parentRecord)) {
+                throw new \RuntimeException(sprintf('Inline parent %s:%d not found', $parentTable, $parentUid), 1795100001);
+            }
+            $childPid = (int)$parentRecord['pid'];
+        }
+
+        $transOrigPointerField = (string)($GLOBALS['TCA']['pages']['ctrl']['transOrigPointerField'] ?? '');
+        if ($transOrigPointerField === '') {
+            return $childPid;
+        }
+        $page = BackendUtility::getRecord('pages', $childPid, $transOrigPointerField);
+        $defaultLanguagePageUid = (int)($page[$transOrigPointerField] ?? 0);
+
+        return $defaultLanguagePageUid > 0 ? $defaultLanguagePageUid : $childPid;
     }
 
     /**
@@ -4418,15 +4533,22 @@ class WriteTableTool extends AbstractRecordTool
      * array in the dataMap. DataMapProcessor's DataMapItem::buildState() reads the
      * persisted l10n_state JSON from the database first, then merges incoming array
      * values on top (see DataMapItem::buildState step 4).
+     *
+     * Inline and file fields have already been taken out of $data at this point
+     * (they are written through a separate datamap), so the caller passes their
+     * names in $inlineFieldNames. Their override has to travel with the parent's
+     * field datamap, which runs before the children are processed.
+     *
+     * @param list<string> $inlineFieldNames
      */
-    protected function ensureL10nStateForTranslation(string $table, int $uid, array $data): array
+    protected function ensureL10nStateForTranslation(string $table, int $uid, array $data, array $inlineFieldNames): array
     {
         $translationParentField = $this->tableAccessService->getTranslationParentFieldName($table);
         if (!$translationParentField) {
             return $data;
         }
 
-        // $uid is already the workspace UID (resolved by the caller)
+        // $uid is the live UID; the translation parent is the same in the workspace version
         $record = BackendUtility::getRecord($table, $uid, $translationParentField);
         if (!$record || empty($record[$translationParentField])) {
             // Not a translation — nothing to do
@@ -4436,7 +4558,7 @@ class WriteTableTool extends AbstractRecordTool
         $columns = $GLOBALS['TCA'][$table]['columns'] ?? [];
         $l10nStateOverrides = [];
 
-        foreach ($data as $fieldName => $_value) {
+        foreach ([...array_keys($data), ...$inlineFieldNames] as $fieldName) {
             $behaviour = $columns[$fieldName]['config']['behaviour'] ?? [];
             if (!empty($behaviour['allowLanguageSynchronization'])) {
                 $l10nStateOverrides[$fieldName] = 'custom';
