@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace Hn\McpServer\MCP\Tool;
 
+use Hn\McpServer\History\ToolCallContext;
 use Hn\McpServer\Traits\ExceptionHandlerTrait;
 use Mcp\Types\CallToolResult;
 use Mcp\Types\TextContent;
+use TYPO3\CMS\Core\Utility\GeneralUtility;
 
 /**
  * Abstract base class for MCP tools
@@ -39,6 +41,9 @@ abstract class AbstractTool implements ToolInterface
      */
     final public function execute(array $params): CallToolResult
     {
+        // Changes made by the tool are tagged in sys_history as made through MCP
+        $toolCallContext = GeneralUtility::makeInstance(ToolCallContext::class);
+        $toolCallContext->enter($this->getName());
         try {
             // Initialize any necessary context (overridden in subclasses)
             $this->initialize();
@@ -48,6 +53,8 @@ abstract class AbstractTool implements ToolInterface
         } catch (\Throwable $e) {
             // Use the trait's exception handler for consistent logging and messaging
             return $this->handleException($e, $this->getName());
+        } finally {
+            $toolCallContext->leave();
         }
     }
     
