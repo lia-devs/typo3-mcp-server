@@ -9,17 +9,26 @@ use Hn\McpServer\Event\AfterRecordWriteEvent;
 use Hn\McpServer\Event\BeforeRecordWriteEvent;
 use Hn\McpServer\Exception\DatabaseException;
 use Hn\McpServer\Exception\ValidationException;
+use Hn\McpServer\Service\DateTimeFieldService;
+use Hn\McpServer\Service\DisplayConditionService;
 use Hn\McpServer\Service\InlineParentService;
 use Hn\McpServer\Service\LanguageService;
+use Hn\McpServer\Service\NewRecordInitializer;
+use Hn\McpServer\Service\PageAccessService;
 use Hn\McpServer\Service\RecordUrlService;
+use Hn\McpServer\Service\SelectItemResolver;
+use Hn\McpServer\Service\TableAccessService;
 use Mcp\Types\CallToolResult;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use TYPO3\CMS\Backend\Utility\BackendUtility;
+use TYPO3\CMS\Backend\View\BackendLayoutView;
 use TYPO3\CMS\Core\Configuration\FlexForm\FlexFormTools;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 use TYPO3\CMS\Core\Database\ConnectionPool;
+use TYPO3\CMS\Core\Database\RelationHandler;
 use TYPO3\CMS\Core\Database\Query\Restriction\DeletedRestriction;
+use TYPO3\CMS\Core\Database\ReferenceIndex;
 use TYPO3\CMS\Core\Database\Query\Restriction\WorkspaceRestriction;
 
 /**
@@ -97,11 +106,13 @@ class WriteTableTool extends AbstractRecordTool
                             'on "update" setting "pid" moves the record to that page (combine with "position" to control where on the new page it lands; e.g. data: {"pid": 1} moves the record to page 1). ' .
                             ($hasMultipleLanguages ? 'Language fields (sys_language_uid) accept ISO codes like "de", "fr" instead of numeric IDs. ' .
                                 '"update" never changes the language of a record; to translate a record use "translate", which creates a linked translation. ' : '') .
+                            'Date and time fields take ISO 8601 values like ReadTable returns them, e.g. "2026-11-27T14:30:00+01:00", "2026-11-27 14:30" (without an offset the time is local time in the server timezone ' . date_default_timezone_get() . ', as entered in the backend form), "2026-11-27" for date fields and "14:30" for time fields. ' .
                             'Inline relations can be specified as arrays - UIDs for independent tables, record data for embedded tables. ' .
                             'For embedded tables (e.g. file references), the array fully replaces the existing list: ' .
                             'children present in the previous record but missing from the new array are deleted. ' .
                             'To keep an existing child include it as {"uid": <existing>, ...}; only the fields you set are patched. ' .
                             'Array order drives display order. ' .
+                            'Fields that GetTableSchema marks [Required] for the record type must be filled on "create" (unless the backend form has a default for them, which is then used) and cannot be emptied on "update"; [minitems: N] means the relation needs at least N items. ' .
                             'For text fields in update actions, instead of providing the full text, you can provide an array of search-and-replace operations: ' .
                             '[{"search": "old text", "replace": "new text"}]. Each operation can optionally include "replaceAll": true. ' .
                             'Operations are applied sequentially. Each search string must match exactly once unless replaceAll is true.',
@@ -329,6 +340,10 @@ class WriteTableTool extends AbstractRecordTool
      */
     protected function createRecord(string $table, int $pid, array $data, ?string $position): CallToolResult
     {
+        // "after:N" / "before:N" put the record on N's page, whatever pid says
+        // (#50). Run every check below for that page.
+        $pid = $this->getPositionReferencePage($table, $position) ?? $pid;
+
         // Pre-validate page access for non-admin users
         $pageAccessError = $this->validatePageAccess($pid);
         if ($pageAccessError !== null) {
@@ -348,6 +363,11 @@ class WriteTableTool extends AbstractRecordTool
         $validationResult = $this->validateRecordData($table, $data, 'create', null, $pid);
         if ($validationResult !== true) {
             return $this->createErrorResult('Validation error: ' . $validationResult);
+        }
+
+        $workspaceError = $this->getMissingWorkspaceError($table);
+        if ($workspaceError !== null) {
+            return $this->createErrorResult($workspaceError);
         }
         
         // Extract inline relations before converting data
@@ -494,9 +514,11 @@ class WriteTableTool extends AbstractRecordTool
         $liveParentUid = $this->getLiveUid($table, $parentUid);
         
         // Now process inline relations with the resolved parent UID
+        $embeddedRelations = [];
         if (!empty($inlineRelations)) {
             $childDataMap = [];
-            $embeddedRelations = $this->processInlineRelations($childDataMap, $table, $parentUid, $pid, $inlineRelations);
+            $childPid = $this->resolveInlineChildPid($table, $parentUid);
+            $embeddedRelations = $this->processInlineRelations($childDataMap, $table, $parentUid, $childPid, $inlineRelations);
 
             if (!empty($childDataMap)) {
                 // Create a new DataHandler instance for child records
@@ -531,6 +553,13 @@ class WriteTableTool extends AbstractRecordTool
         // A new inline child (e.g. tt_content pointing at a news record) changes its parent.
         $this->inlineParentService->markModified($table, $liveUid, $previousInlineParents);
 
+        if ($embeddedRelations !== []) {
+            $this->syncInlineParentBookkeeping($table, $liveUid, array_map(
+                static fn(array $relation): int => count(array_unique($relation['order'])),
+                $embeddedRelations
+            ));
+        }
+
         $eventDispatcher = GeneralUtility::makeInstance(EventDispatcherInterface::class);
         $eventDispatcher->dispatch(new AfterRecordWriteEvent($table, 'create', $liveUid, $data, $pid));
 
@@ -547,10 +576,24 @@ class WriteTableTool extends AbstractRecordTool
      */
     protected function updateRecord(string $table, int $uid, array $data, ?string $position = null, bool $dispatchEvent = true): CallToolResult
     {
+        // "after:N" / "before:N" move the record to N's page, like a pid would.
+        // Treat it as one, so the validation checks the page the record ends up on.
+        $referencePage = $this->getPositionReferencePage($table, $position);
+        if ($referencePage !== null
+            && $referencePage !== (array_key_exists('pid', $data) ? (int)$data['pid'] : $this->getWorkspacePid($table, $uid))
+        ) {
+            $data['pid'] = $referencePage;
+        }
+
         // Validate the data
         $validationResult = $this->validateRecordData($table, $data, 'update', $uid);
         if ($validationResult !== true) {
             return $this->createErrorResult('Validation error: ' . $validationResult);
+        }
+
+        $workspaceError = $this->getMissingWorkspaceError($table);
+        if ($workspaceError !== null) {
+            return $this->createErrorResult($workspaceError);
         }
 
         // Extract pid as a special field — it's not a TCA column, but setting it
@@ -571,7 +614,7 @@ class WriteTableTool extends AbstractRecordTool
 
         // For translation records, add l10n_state overrides so DataHandler treats
         // explicitly updated fields as "custom" (not synced from parent)
-        $data = $this->ensureL10nStateForTranslation($table, $uid, $data);
+        $data = $this->ensureL10nStateForTranslation($table, $uid, $data, array_keys($inlineRelations));
 
         // Resolve the live UID to workspace UID (once, used throughout)
         $workspaceUid = $this->resolveToWorkspaceUid($table, $uid);
@@ -600,13 +643,12 @@ class WriteTableTool extends AbstractRecordTool
         }
         
         // Now process inline relations with the resolved parent UID
+        $embeddedRelations = [];
         if (!empty($inlineRelations)) {
-            // Get record's pid for creating new inline records
-            $record = BackendUtility::getRecord($table, $workspaceUid, 'pid');
-            $pid = $record['pid'] ?? 0;
-            
+            $childPid = $this->resolveInlineChildPid($table, $workspaceUid);
+
             $childDataMap = [];
-            $embeddedRelations = $this->processInlineRelations($childDataMap, $table, $workspaceUid, $pid, $inlineRelations, $uid);
+            $embeddedRelations = $this->processInlineRelations($childDataMap, $table, $workspaceUid, $childPid, $inlineRelations, $uid);
 
             // A new DataHandler instance is needed even when $childDataMap ends up empty
             // (a pure reorder of already-existing children has nothing to patch), since
@@ -651,6 +693,14 @@ class WriteTableTool extends AbstractRecordTool
         // children changed, and so do the inline parents it belongs to.
         $this->inlineParentService->markModified($table, $uid, $previousInlineParents);
 
+        // After markModified(), so the parent has its workspace version.
+        if ($embeddedRelations !== []) {
+            $this->syncInlineParentBookkeeping($table, $uid, array_map(
+                static fn(array $relation): int => count(array_unique($relation['order'])),
+                $embeddedRelations
+            ));
+        }
+
         // Suppressed when called as the inner step of translateRecord(), which
         // dispatches a single 'translate' event for the whole operation instead.
         if ($dispatchEvent) {
@@ -672,6 +722,11 @@ class WriteTableTool extends AbstractRecordTool
      */
     protected function deleteRecord(string $table, int $uid): CallToolResult
     {
+        $workspaceError = $this->getMissingWorkspaceError($table);
+        if ($workspaceError !== null) {
+            return $this->createErrorResult($workspaceError);
+        }
+
         // Resolve the live UID to workspace UID
         $workspaceUid = $this->resolveToWorkspaceUid($table, $uid);
 
@@ -1024,6 +1079,11 @@ class WriteTableTool extends AbstractRecordTool
      */
     protected function translateRecord(string $table, int $uid, int $targetLanguageUid, array $data = []): CallToolResult
     {
+        $workspaceError = $this->getMissingWorkspaceError($table);
+        if ($workspaceError !== null) {
+            return $this->createErrorResult($workspaceError);
+        }
+
         // Check if table supports translations
         $languageField = $this->tableAccessService->getLanguageFieldName($table);
         if (!$languageField) {
@@ -1036,9 +1096,16 @@ class WriteTableTool extends AbstractRecordTool
             return $this->createErrorResult('Table ' . $table . ' does not have a translation parent field configured');
         }
 
-        // Get the record to be translated
+        // Get the record to be translated. One the user may not read is refused
+        // like a missing one, before anything about it is checked.
         $record = BackendUtility::getRecord($table, $uid);
-        if (!$record) {
+        $readableRecord = $record;
+        if (is_array($readableRecord)) {
+            BackendUtility::workspaceOL($table, $readableRecord);
+        }
+        if (!$record || !is_array($readableRecord)
+            || !GeneralUtility::makeInstance(PageAccessService::class)->isRecordReadable($table, $readableRecord)
+        ) {
             return $this->createErrorResult('Record not found');
         }
 
@@ -1088,7 +1155,13 @@ class WriteTableTool extends AbstractRecordTool
             // and those normalized values are what gets persisted and reported
             // in the event below. The normalizations are guarded by type checks,
             // so updateRecord() re-validating them is a no-op.
-            $validationResult = $this->validateRecordData($table, $fieldValues, 'update', $uid);
+            // Validate against the record as the translation will be (its language and
+            // parent), so display conditions like FIELD:sys_language_uid:>:0 judge the
+            // fields the way updateRecord() does once the translation exists.
+            $validationResult = $this->validateRecordData($table, $fieldValues, 'update', $uid, 0, [
+                $languageField => $targetLanguageUid,
+                $translationParentField => $uid,
+            ]);
             if ($validationResult !== true) {
                 return $this->createErrorResult('Validation error: ' . $validationResult);
             }
@@ -1203,12 +1276,14 @@ class WriteTableTool extends AbstractRecordTool
      *
      * A type given in the data wins. Otherwise an existing record keeps its type,
      * taken from the workspace version the write goes to (it may differ from the
-     * live row). A new record gets the TCA default of the type field. Tables
+     * live row). A new record gets the type the backend form initializes it with
+     * (TCAdefaults of page and user TSconfig, then the TCA default). Tables
      * without a local type field have no record type ('').
      *
      * @param array|null $existingRecord Existing record with workspace overlay applied, null for new records
+     * @param array|null $newRecordRow Row of a new record as the backend form initializes it
      */
-    protected function resolveRecordType(string $table, array $data, ?array $existingRecord): string
+    protected function resolveRecordType(string $table, array $data, ?array $existingRecord, ?array $newRecordRow = null): string
     {
         $typeField = $this->tableAccessService->getTypeFieldName($table);
         if ($typeField === null || $typeField === '') {
@@ -1220,6 +1295,9 @@ class WriteTableTool extends AbstractRecordTool
         if ($existingRecord !== null) {
             return (string)($existingRecord[$typeField] ?? '');
         }
+        if ($newRecordRow !== null && isset($newRecordRow[$typeField]) && is_scalar($newRecordRow[$typeField])) {
+            return (string)$newRecordRow[$typeField];
+        }
         return (string)($GLOBALS['TCA'][$table]['columns'][$typeField]['config']['default'] ?? '');
     }
 
@@ -1227,9 +1305,11 @@ class WriteTableTool extends AbstractRecordTool
      * Validate record data against TCA
      * 
      * @param int|null $uid Record UID (required for update actions)
+     * @param array $recordOverrides Values the record will have that differ from the stored
+     *        record $uid, e.g. the language fields of a translation that is not created yet
      * @return true|string True if valid, error message if invalid
      */
-    protected function validateRecordData(string $table, array &$data, string $action, ?int $uid = null, int $pid = 0)
+    protected function validateRecordData(string $table, array &$data, string $action, ?int $uid = null, int $pid = 0, array $recordOverrides = [])
     {
         // Table access has already been validated by ensureTableAccess() before this method is called
         // No need to re-check table existence here
@@ -1256,8 +1336,27 @@ class WriteTableTool extends AbstractRecordTool
             }
         }
 
+        // colPos holds one column. The select validation splits lists and
+        // comma-separated strings, and DataHandler drops empty entries of a CSV
+        // value, so [1] and "1," both end up as column 1. Reduce such a value to
+        // that column first, so every check sees what storage receives, and refuse
+        // more than one column.
+        if ($table === 'tt_content' && array_key_exists('colPos', $data)) {
+            $columns = $data['colPos'];
+            if (is_string($columns) && str_contains($columns, ',')) {
+                $columns = GeneralUtility::trimExplode(',', $columns, true);
+            }
+            if (is_array($columns)) {
+                if (count($columns) !== 1 || !is_scalar(reset($columns))) {
+                    return "Field 'colPos' takes a single column number, not a list";
+                }
+                $data['colPos'] = reset($columns);
+            }
+        }
+
         // Build merged record context for dynamic select item resolution (itemsProcFunc, TSconfig)
         $currentRecord = null;
+        $recordShownBefore = null;
         if ($action === 'update' && $uid) {
             $existingRecord = BackendUtility::getRecord($table, $uid) ?? [];
 
@@ -1275,6 +1374,18 @@ class WriteTableTool extends AbstractRecordTool
                     $currentRecord = $existingRecord;
                 }
             }
+            // A record the user may not read is refused like a missing one, before its
+            // stored values (record type, display conditions, ...) decide any check:
+            // the outcome of those checks would reveal its content otherwise.
+            if ($currentRecord === [] || !GeneralUtility::makeInstance(PageAccessService::class)->isRecordReadable($table, $currentRecord)) {
+                return "Record {$uid} not found in table '{$table}'";
+            }
+            // The stored record decides which fields were shown before this write
+            $recordShownBefore = $currentRecord;
+            if ($recordOverrides !== []) {
+                $existingRecord = array_replace($existingRecord, $recordOverrides);
+                $currentRecord = array_replace($currentRecord, $recordOverrides);
+            }
             $languageControlFields = array_filter([
                 $this->tableAccessService->getLanguageFieldName($table),
                 $this->tableAccessService->getTranslationParentFieldName($table),
@@ -1290,7 +1401,10 @@ class WriteTableTool extends AbstractRecordTool
                 }
             }
 
-            $mergedRecord = array_merge($existingRecord, $data);
+            // The workspace version is what this update writes to. Its page and
+            // column may differ from the live row (e.g. moved in the workspace), and
+            // select items and placement have to be checked where it really is.
+            $mergedRecord = array_merge($currentRecord, $data);
         } else {
             $mergedRecord = array_merge($data, ['pid' => $pid]);
         }
@@ -1330,13 +1444,21 @@ class WriteTableTool extends AbstractRecordTool
             }
         }
 
+        // A new record starts with the values the backend form would give it. They
+        // decide the record type when the data has none (TCAdefaults) and fill
+        // required fields the data leaves empty (e.g. news "datetime").
+        $newRecordRow = $action === 'create'
+            ? GeneralUtility::makeInstance(NewRecordInitializer::class)->initialize($table, $effectivePid, $data)
+            : null;
+
         // Record type the record has after this write. TCEFORM may disable a field
         // globally and re-enable it for single types (or the other way round), so
         // the access check below has to know it, just like the backend form does.
         $typeField = $this->tableAccessService->getTypeFieldName($table);
-        $recordType = $this->resolveRecordType($table, $data, $currentRecord);
+        $recordType = $this->resolveRecordType($table, $data, $currentRecord, $newRecordRow);
 
         // Validate and convert field values
+        $dateTimeService = GeneralUtility::makeInstance(DateTimeFieldService::class);
         foreach ($data as $fieldName => $value) {
             $fieldConfig = $this->tableAccessService->getFieldConfig($table, $fieldName);
             if (!$fieldConfig) {
@@ -1344,31 +1466,31 @@ class WriteTableTool extends AbstractRecordTool
             }
 
             // Check if field is accessible (exclude fields, inaccessible inline
-            // relations, TCEFORM disabled for this page and record type)
-            if (!$this->tableAccessService->canAccessField($table, $fieldName, $recordType, $tsConfigPid)) {
-                return "Field '{$fieldName}' is not accessible";
+            // relations, TCEFORM disabled for this page and record type). Positional
+            // fields like colPos pass the TCEFORM part, see isPositionalField().
+            $denialReason = $this->tableAccessService->getFieldAccessDenialReason($table, $fieldName, $recordType, $tsConfigPid);
+            if ($denialReason !== null) {
+                return $this->formatFieldNotAccessible($fieldName, $denialReason);
             }
 
             // Validate field value (with record context for dynamic select item resolution)
             $validationError = $this->tableAccessService->validateFieldValue($table, $fieldName, $value, $mergedRecord);
             if ($validationError !== null) {
+                if ($table === 'tt_content' && $fieldName === 'colPos') {
+                    $validationError .= $this->describeColumnItems($mergedRecord, (int)$effectivePid);
+                }
                 return $validationError;
             }
             
-            // Handle date/time fields - convert ISO 8601 to timestamp for TYPO3
-            if (!empty($fieldConfig['config']['eval'])) {
-                $evalRules = GeneralUtility::trimExplode(',', $fieldConfig['config']['eval'], true);
-                if (array_intersect(['date', 'datetime', 'time'], $evalRules)) {
-                    if (is_string($value) && preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/', $value)) {
-                        try {
-                            $dateTime = new \DateTime($value);
-                            $data[$fieldName] = $dateTime->getTimestamp();
-                        } catch (\Exception $e) {
-                            // Log the error but let DataHandler handle the invalid date
-                            $this->logException($e, 'parsing date value');
-                        }
-                    }
+            // Date/time fields: hand DataHandler the value it stores as is (timestamp,
+            // seconds since midnight or native local DB string). An ISO string would be
+            // shifted by the server's UTC offset in TYPO3 13 (see DateTimeFieldService).
+            if ($dateTimeService->getSettingsFromConfig($fieldConfig['config'] ?? []) !== null) {
+                $dateTimeError = $this->convertDateTimeFields($table, $data, [$fieldName]);
+                if ($dateTimeError !== null) {
+                    return $dateTimeError;
                 }
+                continue;
             }
             
             // Validate inline/file field type
@@ -1377,6 +1499,21 @@ class WriteTableTool extends AbstractRecordTool
                 $validationError = $this->validateInlineRelationData($fieldConfig, $value);
                 if ($validationError !== null) {
                     return "Field '{$fieldName}': " . $validationError;
+                }
+                // Embedded children are written by DataHandler, which silently skips an
+                // empty required field instead of reporting it. Check them like a record
+                // of their own before anything is written.
+                $foreignTable = (string)($fieldConfig['config']['foreign_table'] ?? '');
+                if ($this->tableAccessService->isEmbeddedChildTable($foreignTable)) {
+                    $validationError = $this->validateEmbeddedChildren(
+                        $foreignTable,
+                        $data[$fieldName],
+                        $this->resolveInlineChildValidationPid($table, $action, $uid, $effectivePid),
+                        $this->getInlineOwnershipFields($fieldConfig['config'], $table)
+                    );
+                    if ($validationError !== null) {
+                        return "Field '{$fieldName}', " . $validationError;
+                    }
                 }
                 continue;
             }
@@ -1389,7 +1526,14 @@ class WriteTableTool extends AbstractRecordTool
                 }
             }
         }
-        
+
+        if ($table === 'tt_content') {
+            $columnError = $this->validateColumnPlacement($data, $action, $mergedRecord, $currentRecord, $newRecordRow, (int)$effectivePid);
+            if ($columnError !== null) {
+                return $columnError;
+            }
+        }
+
         // After validating all field values, check field availability based on record type
         // This ensures type field validation happens first
 
@@ -1467,8 +1611,679 @@ class WriteTableTool extends AbstractRecordTool
                 }
             }
         }
-        
+
+        $requiredError = $this->validateRequiredFields(
+            $table,
+            $data,
+            $action,
+            $availableFields,
+            $recordType,
+            $currentRecord,
+            $uid,
+            $newRecordRow,
+            $tsConfigPid,
+            $recordShownBefore
+        );
+        if ($requiredError !== null) {
+            return $requiredError;
+        }
+
         return true;
+    }
+
+    /**
+     * "Field 'x' is not accessible: <reason>." plus what to do about it.
+     */
+    protected function formatFieldNotAccessible(string $fieldName, string $reason): string
+    {
+        return sprintf(
+            "Field '%s' is not accessible: %s. Leave the field out of the data.",
+            $fieldName,
+            $reason
+        );
+    }
+
+    /**
+     * Names the columns behind the colPos values, so a refused colPos tells the
+     * reader which column to pick instead of a bare list of numbers. The items are
+     * the ones the value was checked against: the columns of the page's backend
+     * layout, or the grid columns of a b13/container parent.
+     */
+    protected function describeColumnItems(array $mergedRecord, int $pageId): string
+    {
+        $resolved = GeneralUtility::makeInstance(SelectItemResolver::class)
+            ->resolveSelectItems('tt_content', 'colPos', $mergedRecord);
+        if ($resolved === null || $resolved['values'] === []) {
+            return '';
+        }
+        $columns = array_map(
+            static function (string $value) use ($resolved): string {
+                $label = TableAccessService::translateLabel((string)($resolved['labels'][$value] ?? ''));
+                return $label !== '' ? sprintf('%s (%s)', $value, $label) : $value;
+            },
+            $resolved['values']
+        );
+        $containerUid = (int)($mergedRecord['tx_container_parent'] ?? 0);
+        return sprintf(
+            '. colPos is the column the element is placed in; %s has these columns: %s',
+            $containerUid > 0 ? sprintf('its container (tx_container_parent %d)', $containerUid) : sprintf('the backend layout of page %d', $pageId),
+            implode(', ', $columns)
+        );
+    }
+
+    /**
+     * Page that "after:N" / "before:N" places a record on: the page of record N
+     * (its workspace version). DataHandler puts the record there whatever pid
+     * the write names, and that reference wins on purpose (#50). The checks of
+     * the write (page access, TCEFORM, columns) have to run for this page, not
+     * for the named one. Null without such a reference, or when N does not
+     * exist (left to the position handling).
+     */
+    protected function getPositionReferencePage(string $table, ?string $position): ?int
+    {
+        foreach (['after:', 'before:'] as $prefix) {
+            if ($position !== null && str_starts_with($position, $prefix)) {
+                return $this->getWorkspacePid($table, (int)substr($position, strlen($prefix)));
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Page of a record as the current workspace sees it (a record moved in the
+     * workspace is on its new page), or null when the record does not exist.
+     */
+    protected function getWorkspacePid(string $table, int $uid): ?int
+    {
+        $record = BackendUtility::getRecord($table, $uid);
+        if (!is_array($record)) {
+            return null;
+        }
+        $liveRecord = $record;
+        BackendUtility::workspaceOL($table, $record);
+        return (int)((is_array($record) ? $record : $liveRecord)['pid'] ?? 0);
+    }
+
+    /**
+     * A container child's column comes from the colPos items as well:
+     * b13/container's itemsProcFunc offers the grid column that matches the
+     * child's colPos, and nothing when the grid has no such column. An empty
+     * list would make the select validation fall back to the static TCA items
+     * (0-3), so a child could land in a column its container never renders.
+     */
+    protected function validateContainerColumn(array $record, int $colPos, int $containerUid, int $pageId): ?string
+    {
+        $resolved = GeneralUtility::makeInstance(SelectItemResolver::class)->resolveSelectItems(
+            'tt_content',
+            'colPos',
+            array_merge($record, ['pid' => $pageId, 'colPos' => $colPos, 'tx_container_parent' => $containerUid])
+        );
+        if ($resolved === null || $resolved['values'] !== []) {
+            return null;
+        }
+        return sprintf(
+            "Field 'colPos' value '%d' is not a column of the container it is placed in (tx_container_parent %d). "
+            . 'Use a column of that container, or set tx_container_parent to 0 to place the element in a column of the page.',
+            $colPos,
+            $containerUid
+        );
+    }
+
+    /**
+     * Checks the column a content element ends up in whenever it is placed: on
+     * create, and on update when colPos or the page changes. The column is the
+     * one given in the data, else the one the element already has (its
+     * workspace version), else the default of a new element. Elements that stay
+     * where they are remain editable, even in a column checked out below.
+     *
+     * - A column the page does not have is refused. When colPos was given, the
+     *   field validation already checked it against the colPos items (the
+     *   columns of the page's backend layout); a move to another page without
+     *   colPos is checked here, otherwise the element would vanish into a
+     *   column the target page does not show.
+     * - The page module only lets a user place content in the columns that
+     *   mod.SHARED.colPos_list allows (page TSconfig, or user TSconfig via
+     *   page.mod.SHARED.colPos_list); the other columns are shown as
+     *   restricted. The colPos items do not know this limit.
+     *
+     * Children of b13/container elements sit in the grid columns of their
+     * container instead, which the page layout and mod.SHARED.colPos_list do not
+     * cover. Their column must be one the container grid offers. An element that
+     * leaves its container counts as placed in a page column.
+     */
+    protected function validateColumnPlacement(
+        array $data,
+        string $action,
+        array $mergedRecord,
+        ?array $currentRecord,
+        ?array $newRecordRow,
+        int $pageId
+    ): ?string {
+        if ($action === 'translate' || $pageId <= 0) {
+            return null;
+        }
+        $colPosGiven = array_key_exists('colPos', $data);
+        $record = array_merge($newRecordRow ?? [], $mergedRecord);
+        $colPos = $record['colPos'] ?? $GLOBALS['TCA']['tt_content']['columns']['colPos']['config']['default'] ?? 0;
+        if (!is_numeric($colPos)) {
+            return null;
+        }
+        $colPos = (int)$colPos;
+        $containerUid = (int)($record['tx_container_parent'] ?? 0);
+
+        $pageChanged = $currentRecord !== null && (int)($currentRecord['pid'] ?? 0) !== $pageId;
+        $columnChanged = $currentRecord === null
+            || (int)($currentRecord['colPos'] ?? 0) !== $colPos
+            || (int)($currentRecord['tx_container_parent'] ?? 0) !== $containerUid;
+        if ($action !== 'create' && !$pageChanged && !$columnChanged) {
+            return null;
+        }
+
+        if ($containerUid > 0) {
+            return $this->validateContainerColumn($record, $colPos, $containerUid, $pageId);
+        }
+
+        if (!$colPosGiven) {
+            $context = array_merge($record, ['pid' => $pageId, 'colPos' => $colPos]);
+            if ($this->tableAccessService->validateFieldValue('tt_content', 'colPos', $colPos, $context) !== null) {
+                return sprintf(
+                    "The element would be in colPos %d, which page %d does not have; set colPos as well",
+                    $colPos,
+                    $pageId
+                ) . $this->describeColumnItems($context, $pageId);
+            }
+        }
+
+        $colPosList = trim((string)(BackendUtility::getPagesTSconfig($pageId)['mod.']['SHARED.']['colPos_list'] ?? ''));
+        if ($colPosList === '') {
+            return null;
+        }
+        $allowedColumns = array_unique(GeneralUtility::intExplode(',', $colPosList, true));
+        if (in_array($colPos, $allowedColumns, true)) {
+            return null;
+        }
+
+        $columnNames = [];
+        try {
+            $columnNames = GeneralUtility::makeInstance(BackendLayoutView::class)
+                ->getBackendLayoutForPage($pageId)
+                ->getUsedColumns();
+        } catch (\Throwable) {
+            // Names are only decoration for the message.
+        }
+        $describe = static function (int $column) use ($columnNames): string {
+            $name = (string)($columnNames[$column] ?? '');
+            return $name !== '' ? sprintf('%d (%s)', $column, TableAccessService::translateLabel($name)) : (string)$column;
+        };
+        $placeable = array_values(array_filter(
+            $allowedColumns,
+            static fn(int $column): bool => $columnNames === [] || isset($columnNames[$column])
+        ));
+
+        return sprintf(
+            "Field 'colPos' value '%d': this column of page %d is restricted for the backend user "
+            . '(mod.SHARED.colPos_list), the page module does not let it place content there. %s',
+            $colPos,
+            $pageId,
+            $placeable === []
+                ? 'No column of this page is open for new content.'
+                : 'Use one of these columns: ' . implode(', ', array_map($describe, $placeable)) . '.'
+        );
+    }
+
+    /**
+     * Check that the required fields of the record type are filled after the write.
+     *
+     * - create: a required field the data leaves empty is filled with the value the
+     *   backend form initializes a new record with (see NewRecordInitializer), or else
+     *   the TCA default of the type. The value is written into $data, so the stored
+     *   record is the one that was checked. Fields that stay empty are refused.
+     * - update/translate: given fields must not be empty. Other fields are only
+     *   checked when the record type changes, against the stored values.
+     * - A field with a displayCond is only required when the backend form shows it.
+     *   Conditions DisplayConditionService can evaluate are evaluated on the record
+     *   after the write; a field it shows only now (e.g. after switching a variant
+     *   field) is checked against its stored value. A condition it cannot evaluate
+     *   (USER, VERSION, relation fields) only checks values the caller sends.
+     *
+     * @param array $data Record data; on create, filled defaults are added
+     * @param array|null $newRecordRow Row of a new record as the backend form initializes it
+     * @return string|null Error message, null if all required fields are filled
+     */
+    protected function validateRequiredFields(
+        string $table,
+        array &$data,
+        string $action,
+        array $availableFields,
+        string $recordType,
+        ?array $currentRecord,
+        ?int $uid,
+        ?array $newRecordRow,
+        int $tsConfigPid,
+        ?array $recordShownBefore = null
+    ): ?string {
+        $typeField = $this->tableAccessService->getTypeFieldName($table);
+        // On translate, $currentRecord already carries the translation's language;
+        // the original still decides which fields were shown before
+        $recordShownBefore ??= $currentRecord;
+        $languageField = $this->tableAccessService->getLanguageFieldName($table);
+
+        if ($typeField && !str_contains($typeField, ':')) {
+            $schemaType = (string)BackendUtility::getTCAtypeValue($table, [$typeField => $recordType]);
+            if ($schemaType !== $recordType) {
+                $recordType = $schemaType;
+                $availableFields = $this->tableAccessService->getAvailableFields($table, $recordType, $tsConfigPid ?: null);
+            }
+        }
+        $typeChanged = $action === 'update'
+            && $currentRecord !== null
+            && $typeField
+            && array_key_exists($typeField, $data)
+            && (string)$data[$typeField] !== (string)($currentRecord[$typeField] ?? '');
+
+        // Fields that have to be filled (when shown)
+        $requiredFields = [];
+        foreach ($availableFields as $fieldName => $fieldConfig) {
+            if ($fieldName === $typeField || $fieldName === $languageField || !empty($fieldConfig['mcp']['computed'])) {
+                continue;
+            }
+            $config = is_array($fieldConfig['config'] ?? null) ? $fieldConfig['config'] : $fieldConfig;
+            $requiredItems = $this->getRequiredItemCount($config);
+            if ($requiredItems === 0
+                || !empty($config['readOnly'])
+                || in_array($config['type'] ?? '', ['slug', 'uuid', 'passthrough', 'none', 'user', 'flex'], true)
+            ) {
+                continue;
+            }
+            $requiredFields[$fieldName] = [$fieldConfig, $config, $requiredItems];
+        }
+
+        $isNew = $action === 'create';
+        if ($isNew) {
+            // Fill the defaults of unconditionally required fields first: display
+            // conditions of other fields have to see the values that get stored.
+            // Conditional fields get their default in the loop below, so a condition
+            // on another conditional field's default still depends on field order.
+            foreach ($requiredFields as $fieldName => [$fieldConfig, $config, $requiredItems]) {
+                if (empty($fieldConfig['displayCond'])) {
+                    $this->fillDefaultOfEmptyRequiredField($data, $fieldName, $config, $requiredItems, $newRecordRow);
+                }
+            }
+        }
+
+        // The record as it is after this write, for display conditions
+        $recordAfter = array_merge($isNew ? ($newRecordRow ?? []) : ($currentRecord ?? []), $data);
+        $displayConditionService = GeneralUtility::makeInstance(DisplayConditionService::class);
+
+        $violations = [];
+        foreach ($requiredFields as $fieldName => [$fieldConfig, $config, $requiredItems]) {
+            // A field with a displayCond is only required while the form shows it
+            $shownOnlyNow = false;
+            if (!empty($fieldConfig['displayCond'])) {
+                $shown = $displayConditionService->evaluate($table, $fieldConfig['displayCond'], $recordAfter, $isNew);
+                if ($shown === false) {
+                    continue;
+                }
+                if ($shown === null && !array_key_exists($fieldName, $data)) {
+                    // Cannot tell whether it is shown: only check values the caller sends
+                    continue;
+                }
+                $shownOnlyNow = $shown === true && !$isNew && $recordShownBefore !== null
+                    && $displayConditionService->evaluate($table, $fieldConfig['displayCond'], $recordShownBefore, false) === false;
+            }
+
+            if ($isNew) {
+                if ($this->fillDefaultOfEmptyRequiredField($data, $fieldName, $config, $requiredItems, $newRecordRow)) {
+                    continue;
+                }
+                $itemCount = array_key_exists($fieldName, $data) ? $this->countFieldItems($config, $data[$fieldName]) : 0;
+            } elseif (array_key_exists($fieldName, $data)) {
+                $itemCount = $this->countFieldItems($config, $data[$fieldName]);
+            } elseif (($typeChanged || $shownOnlyNow) && $uid !== null) {
+                $itemCount = $this->countStoredFieldItems($table, $fieldName, $config, $currentRecord, $uid);
+            } else {
+                continue;
+            }
+
+            if ($itemCount >= $requiredItems) {
+                continue;
+            }
+
+            $label = isset($fieldConfig['label']) ? TableAccessService::translateLabel((string)$fieldConfig['label']) : '';
+            $description = $fieldName . ($label !== '' && $label !== $fieldName ? ' (' . $label . ')' : '');
+            if ($this->isRelationField($config)) {
+                $description .= sprintf(
+                    ': needs at least %d item%s, got %d',
+                    $requiredItems,
+                    $requiredItems === 1 ? '' : 's',
+                    $itemCount
+                );
+            }
+            $violations[] = $description;
+        }
+
+        if ($violations === []) {
+            return null;
+        }
+
+        return sprintf(
+            'Required fields are missing or empty for %s: %s. '
+            . 'Provide them with real content (ask the user if it is not known)%s. '
+            . 'GetTableSchema marks these fields as [Required] or [Required when <condition>].',
+            $recordType !== '' ? "record type '{$recordType}' of table '{$table}'" : "table '{$table}'",
+            implode('; ', $violations),
+            $typeField ? ' or choose another record type' : ''
+        );
+    }
+
+    /**
+     * Check the required fields of embedded inline children (and their own embedded
+     * children) the way validateRequiredFields() checks a top-level record: a new child
+     * like a create, an existing child ({"uid": N, ...}) like an update of the fields it
+     * sends. Defaults filled for a new child are written back into $children, and so are
+     * date/time values converted to their stored form. Nothing is written before this
+     * passes: the children are processed after the parent is saved, without a transaction.
+     *
+     * @param array $children The child records as sent for the inline field
+     * @param int $pid Page the children live on
+     * @param array<string, mixed> $relationValues Values the relation itself writes into a new
+     *        child (foreign_match_fields, foreign_table_field); they count as filled
+     * @return string|null Error message naming the item, null if all children are valid
+     */
+    protected function validateEmbeddedChildren(string $childTable, array &$children, int $pid, array $relationValues = []): ?string
+    {
+        foreach ($children as $index => &$childData) {
+            if (!is_array($childData)) {
+                continue;
+            }
+
+            $childUid = (isset($childData['uid']) && is_numeric($childData['uid']) && (int)$childData['uid'] > 0)
+                ? (int)$childData['uid']
+                : null;
+            // Name the item the way the caller sent it: its array index and live uid.
+            $item = sprintf('item at index %d (%s)', $index, $childUid !== null ? "uid {$childUid}" : 'new record');
+
+            $dateTimeError = $this->convertDateTimeFields($childTable, $childData);
+            if ($dateTimeError !== null) {
+                return "{$item}: {$dateTimeError}";
+            }
+
+            $fields = $childData;
+            unset($fields['uid']);
+            // A new child gets the relation's own values on insert, overriding what was sent.
+            if ($childUid === null) {
+                $fields = array_replace($fields, $relationValues);
+            }
+
+            $currentRecord = null;
+            $newRecordRow = null;
+            if ($childUid !== null) {
+                // The version the write goes to; ownership is checked when the children are processed.
+                $currentRecord = BackendUtility::getRecord($childTable, $childUid);
+                if ($currentRecord === null) {
+                    continue;
+                }
+                BackendUtility::workspaceOL($childTable, $currentRecord);
+                if (!is_array($currentRecord)) {
+                    continue;
+                }
+            } else {
+                $newRecordRow = GeneralUtility::makeInstance(NewRecordInitializer::class)->initialize($childTable, $pid, $fields);
+            }
+
+            $recordType = $this->resolveRecordType($childTable, $fields, $currentRecord, $newRecordRow);
+            $availableFields = $this->tableAccessService->getAvailableFields($childTable, $recordType, $pid ?: null);
+            $action = $childUid === null ? 'create' : 'update';
+
+            $error = $this->validateRequiredFields(
+                $childTable,
+                $fields,
+                $action,
+                $availableFields,
+                $recordType,
+                $currentRecord,
+                $childUid,
+                $newRecordRow,
+                $pid
+            );
+            if ($error !== null) {
+                return "{$item}: {$error}";
+            }
+
+            // The writer adds the relation's values itself; hand back only what was sent.
+            if ($childUid === null) {
+                $fields = array_diff_key($fields, $relationValues);
+            }
+
+            // Children of the child, e.g. the items of a Collection inside a Collection.
+            foreach ($fields as $nestedField => &$nestedValue) {
+                $nestedConfig = $this->tableAccessService->getFieldConfig($childTable, (string)$nestedField)['config'] ?? [];
+                $nestedTable = (string)($nestedConfig['foreign_table'] ?? '');
+                if (!in_array($nestedConfig['type'] ?? '', ['inline', 'file'], true)
+                    || !is_array($nestedValue)
+                    || !$this->tableAccessService->isEmbeddedChildTable($nestedTable)
+                ) {
+                    continue;
+                }
+                // Nested children only get foreign_match_fields (see resolveNestedEmbeddedRelations()).
+                $nestedMatchFields = is_array($nestedConfig['foreign_match_fields'] ?? null) ? $nestedConfig['foreign_match_fields'] : [];
+                $nestedError = $this->validateEmbeddedChildren($nestedTable, $nestedValue, $pid, $nestedMatchFields);
+                if ($nestedError !== null) {
+                    return "{$item}, field '{$nestedField}', {$nestedError}";
+                }
+            }
+            unset($nestedValue);
+
+            if ($childUid === null) {
+                // Keep the defaults filled for the new child, so the stored record is the one checked.
+                $childData = $fields;
+            } else {
+                $childData = ['uid' => $childData['uid']] + $fields;
+            }
+        }
+        unset($childData);
+
+        return null;
+    }
+
+    /**
+     * Convert the date/time values of a record to the value DataHandler stores as is
+     * (timestamp, seconds since midnight or native local DB string). An ISO string
+     * would be shifted by the server's UTC offset in TYPO3 13 (see DateTimeFieldService).
+     *
+     * @param array<string, mixed> $fields Record data, converted in place
+     * @param list<string>|null $fieldNames Only these fields; null for all
+     * @return string|null Error message for the first value that is no date, null if all are valid
+     */
+    protected function convertDateTimeFields(string $table, array &$fields, ?array $fieldNames = null): ?string
+    {
+        $dateTimeService = GeneralUtility::makeInstance(DateTimeFieldService::class);
+        foreach ($fieldNames ?? array_keys($fields) as $fieldName) {
+            $settings = $dateTimeService->getSettingsFromConfig(
+                $this->tableAccessService->getFieldConfig($table, (string)$fieldName)['config'] ?? []
+            );
+            if ($settings === null || !array_key_exists($fieldName, $fields)) {
+                continue;
+            }
+            try {
+                $fields[$fieldName] = $dateTimeService->convertForStorage($fields[$fieldName], $settings);
+            } catch (\InvalidArgumentException $e) {
+                return "Field '{$fieldName}' expects " . $e->getMessage() . ', got ' . json_encode($fields[$fieldName]);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * On create: give a required field the data leaves empty the value of the new
+     * record row or the TCA default.
+     *
+     * @return bool Whether the field is filled now
+     */
+    protected function fillDefaultOfEmptyRequiredField(array &$data, string $fieldName, array $config, int $requiredItems, ?array $newRecordRow): bool
+    {
+        $itemCount = array_key_exists($fieldName, $data) ? $this->countFieldItems($config, $data[$fieldName]) : 0;
+        if ($itemCount >= $requiredItems) {
+            return true;
+        }
+        $default = $this->getDefaultValueForNewRecord($fieldName, $config, $newRecordRow);
+        if ($default !== null && $this->countFieldItems($config, $default) >= $requiredItems) {
+            $data[$fieldName] = $default;
+            return true;
+        }
+        return false;
+    }
+
+    protected function getRequiredItemCount(array $config): int
+    {
+        $required = !empty($config['required'])
+            || in_array('required', GeneralUtility::trimExplode(',', (string)($config['eval'] ?? ''), true), true);
+
+        return max($required ? 1 : 0, (int)($config['minitems'] ?? 0));
+    }
+
+    protected function isRelationField(array $config): bool
+    {
+        return in_array($config['type'] ?? '', ['inline', 'file', 'group', 'select', 'category', 'folder'], true);
+    }
+
+    /**
+     * Number of items a value holds: distinct non-empty items for relation fields,
+     * 1 or 0 for everything else.
+     */
+    protected function countFieldItems(array $config, mixed $value): int
+    {
+        if ($value === null || $value === false || $value === [] || $value === '') {
+            return 0;
+        }
+
+        // 0 is "no date" in a non-nullable date/time column, but a value (e.g. midnight
+        // of a time field) in a nullable one, where NULL is "no date"
+        $dateTimeService = GeneralUtility::makeInstance(DateTimeFieldService::class);
+        $dateTimeSettings = $dateTimeService->getSettingsFromConfig($config);
+        if ($dateTimeSettings !== null && is_scalar($value)) {
+            return $dateTimeService->isEmptyValue($value, $dateTimeSettings) ? 0 : 1;
+        }
+
+        if ($this->isRelationField($config)) {
+            $items = is_array($value) ? $value : GeneralUtility::trimExplode(',', (string)$value, true);
+            $zeroIsEmpty = ($config['type'] ?? '') !== 'select' || !empty($config['foreign_table']);
+            $items = array_filter(
+                $items,
+                static fn($item) => $item !== null && $item !== '' && $item !== [] && !($zeroIsEmpty && ($item === 0 || $item === '0'))
+            );
+            // The same record listed twice is one item, also as {"uid": N} object (the
+            // write maps both to one child). New inline children (no uid) are all distinct.
+            $seenChildUids = [];
+            $items = array_filter($items, static function ($item) use (&$seenChildUids): bool {
+                if (is_array($item) && is_numeric($item['uid'] ?? null) && (int)$item['uid'] > 0) {
+                    if (isset($seenChildUids[(int)$item['uid']])) {
+                        return false;
+                    }
+                    $seenChildUids[(int)$item['uid']] = true;
+                }
+                return true;
+            });
+            $references = array_filter($items, 'is_scalar');
+            return count(array_unique(array_map('strval', $references))) + count($items) - count($references);
+        }
+
+        if (is_string($value)) {
+            $text = $value;
+            if (!empty($config['enableRichtext'])) {
+                $text = html_entity_decode(strip_tags($text), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+            }
+            $text = trim(str_replace("\u{00A0}", ' ', $text));
+            return $text !== '' ? 1 : 0;
+        }
+
+        // 0 is a valid number
+        if (($config['type'] ?? '') === 'number' && is_numeric($value)) {
+            return 1;
+        }
+
+        return empty($value) ? 0 : 1;
+    }
+
+    /**
+     * Number of items the stored record has in a field, read from the version the
+     * write goes to: a record with a workspace version keeps its own MM relations,
+     * which point to the workspace version's uid, not to the live uid.
+     *
+     * @param array $currentRecord Stored record with workspace overlay applied
+     */
+    protected function countStoredFieldItems(string $table, string $fieldName, array $config, array $currentRecord, int $uid): int
+    {
+        $type = $config['type'] ?? '';
+        $storedValue = $currentRecord[$fieldName] ?? null;
+
+        $usesRelationHandler = in_array($type, ['inline', 'file'], true)
+            || (in_array($type, ['group', 'select', 'category'], true) && !empty($config['MM']));
+        if (!$usesRelationHandler) {
+            return $this->countFieldItems($config, $storedValue);
+        }
+
+        // workspaceOL() keeps the live uid in "uid" and puts the version's uid into
+        // "_ORIG_uid". RelationHandler::initializeForField() takes the version's uid
+        // for MM relations and the live uid (t3ver_oid) for foreign_field relations.
+        $versionUid = (int)($currentRecord['_ORIG_uid'] ?? 0);
+        $baseRecord = $versionUid > 0
+            ? ['uid' => $versionUid, 't3ver_oid' => $uid]
+            : ['uid' => $uid, 't3ver_oid' => 0];
+
+        $relationHandler = GeneralUtility::makeInstance(RelationHandler::class);
+        $relationHandler->setWorkspaceId((int)($GLOBALS['BE_USER']->workspace ?? 0));
+        $relationHandler->initializeForField($table, $config, $baseRecord, is_scalar($storedValue) ? (string)$storedValue : null);
+        $relationHandler->processDeletePlaceholder();
+
+        $distinctItems = [];
+        foreach ($relationHandler->itemArray as $item) {
+            $distinctItems[$item['table'] . ':' . $item['id']] = true;
+        }
+
+        return count($distinctItems);
+    }
+
+    /**
+     * Value a required field of a new record gets when the data leaves it empty: the
+     * value the backend form initializes the record with, else the TCA default of
+     * the record type. Relations (inline, file) are never filled.
+     *
+     * @param array|null $newRecordRow Row of a new record as the backend form initializes it
+     */
+    protected function getDefaultValueForNewRecord(string $fieldName, array $config, ?array $newRecordRow): mixed
+    {
+        if (in_array($config['type'] ?? '', ['inline', 'file'], true)) {
+            return null;
+        }
+        $value = $this->normalizeDateTimeDefault($config, $newRecordRow[$fieldName] ?? null);
+        if (is_scalar($value) && $this->countFieldItems($config, $value) > 0) {
+            return $value;
+        }
+        $default = $this->normalizeDateTimeDefault($config, $config['default'] ?? null);
+
+        return is_scalar($default) ? $default : null;
+    }
+
+    /**
+     * The row of a new record carries the caller's own values as sent (e.g. "00:00"),
+     * not converted like $data. Convert a date/time value to its stored form, so a
+     * value that is empty when stored (midnight in a non-nullable time field) does not
+     * count as filled, and DataHandler never gets an unconverted string.
+     */
+    protected function normalizeDateTimeDefault(array $config, mixed $value): mixed
+    {
+        $dateTimeService = GeneralUtility::makeInstance(DateTimeFieldService::class);
+        $settings = $dateTimeService->getSettingsFromConfig($config);
+        if ($settings === null || !is_scalar($value)) {
+            return $value;
+        }
+        try {
+            return $dateTimeService->convertForStorage($value, $settings);
+        } catch (\InvalidArgumentException) {
+            return null;
+        }
     }
     
     
@@ -1528,6 +2343,59 @@ class WriteTableTool extends AbstractRecordTool
     }
 
     /**
+     * The page whose TSconfig the required-field check of embedded children has to
+     * use: the one the children are stored on (resolveInlineChildPid()), because
+     * TCAdefaults and TCEFORM of that page are what the backend form applies to them.
+     *
+     * Only an existing page stores its children somewhere else than its own pid. A
+     * page being created has no uid and no stored TSconfig yet; the backend form
+     * resolves the configuration of a new page at its parent page as well. Any other record shares its pid
+     * with its children, and $effectivePid already is the pid after a move.
+     */
+    protected function resolveInlineChildValidationPid(string $table, string $action, ?int $uid, int $effectivePid): int
+    {
+        if ($table !== 'pages' || $action === 'create' || $uid === null) {
+            return $effectivePid;
+        }
+
+        return $this->resolveInlineChildPid($table, $uid);
+    }
+
+    /**
+     * The pid new inline children of a record are stored on, as the backend form
+     * does it (TcaInline::addInlineFirstPid()): children of a page live on that
+     * page itself, children of any other record share the record's pid. If that
+     * page is a translation, the default-language page is used instead. Children
+     * always reference the live page uid, never a workspace version.
+     *
+     * The record's pid is read with its workspace overlay: a record moved in the
+     * workspace has its new page in the move pointer, while the live row still
+     * names the page it was moved away from. Children stored there would vanish
+     * with that page.
+     */
+    protected function resolveInlineChildPid(string $parentTable, int $parentUid): int
+    {
+        if ($parentTable === 'pages') {
+            $childPid = (int)(BackendUtility::getLiveVersionIdOfRecord('pages', $parentUid) ?? $parentUid);
+        } else {
+            $parentRecord = BackendUtility::getRecordWSOL($parentTable, $parentUid, 'pid');
+            if (!is_array($parentRecord)) {
+                throw new \RuntimeException(sprintf('Inline parent %s:%d not found', $parentTable, $parentUid), 1795100001);
+            }
+            $childPid = (int)$parentRecord['pid'];
+        }
+
+        $transOrigPointerField = (string)($GLOBALS['TCA']['pages']['ctrl']['transOrigPointerField'] ?? '');
+        if ($transOrigPointerField === '') {
+            return $childPid;
+        }
+        $page = BackendUtility::getRecord('pages', $childPid, $transOrigPointerField);
+        $defaultLanguagePageUid = (int)($page[$transOrigPointerField] ?? 0);
+
+        return $defaultLanguagePageUid > 0 ? $defaultLanguagePageUid : $childPid;
+    }
+
+    /**
      * Process inline relations for DataHandler.
      *
      * @return array<string, array{foreignTable: string, foreignField: string, order: array<int, int|string>}>
@@ -1568,6 +2436,7 @@ class WriteTableTool extends AbstractRecordTool
                 $embeddedRelations[$fieldName] = [
                     'foreignTable' => $foreignTable,
                     'foreignField' => $foreignField,
+                    'ownershipFields' => $this->getInlineOwnershipFields($config, $parentTable),
                     'order' => $order,
                 ];
             } else {
@@ -1579,6 +2448,27 @@ class WriteTableTool extends AbstractRecordTool
         return $embeddedRelations;
     }
     
+    /**
+     * Columns a child row needs besides the foreign field so TYPO3 resolves it back
+     * to its parent: foreign_table_field (the parent table) and foreign_match_fields.
+     *
+     * @return array<string, mixed> column => value
+     */
+    protected function getInlineOwnershipFields(array $config, string $parentTable): array
+    {
+        $fields = [];
+
+        if (is_array($config['foreign_match_fields'] ?? null)) {
+            $fields = $config['foreign_match_fields'];
+        }
+
+        if (!empty($config['foreign_table_field']) && $parentTable !== '') {
+            $fields[$config['foreign_table_field']] = $parentTable;
+        }
+
+        return $fields;
+    }
+
     /**
      * Process embedded inline relations (hideTable=true)
      */
@@ -1734,7 +2624,7 @@ class WriteTableTool extends AbstractRecordTool
      * is therefore enforced the same way the TYPO3 backend itself reorders records: a
      * chain of DataHandler "move after" commands.
      *
-     * @param array $embeddedRelations fieldName => ['foreignTable', 'foreignField', 'order'],
+     * @param array $embeddedRelations fieldName => ['foreignTable', 'foreignField', 'ownershipFields', 'order'],
      *              as returned by processInlineRelations()
      * @return CallToolResult|null an error result if TYPO3 rejected a reorder, null on success
      */
@@ -1768,6 +2658,9 @@ class WriteTableTool extends AbstractRecordTool
 
             // Point newly created children back at their parent. RelationHandler's
             // writeForeignField is for MM relations, not direct foreign fields.
+            // foreign_table_field and foreign_match_fields go along: DataHandler drops
+            // them from the child datamap when the child table has no TCA column for
+            // them, and TYPO3 can't find the child again without them.
             if (!empty($newUids)) {
                 $connection = GeneralUtility::makeInstance(ConnectionPool::class)
                     ->getConnectionForTable($foreignTable);
@@ -1775,7 +2668,7 @@ class WriteTableTool extends AbstractRecordTool
                 foreach ($newUids as $childUid) {
                     $connection->update(
                         $foreignTable,
-                        [$foreignField => $parentLiveUid],
+                        [$foreignField => $parentLiveUid] + ($relation['ownershipFields'] ?? []),
                         ['uid' => $childUid]
                     );
                 }
@@ -1811,6 +2704,37 @@ class WriteTableTool extends AbstractRecordTool
         }
 
         return null;
+    }
+
+    /**
+     * DataHandler counts the children of an inline or file field and indexes the relation while
+     * it writes the parent. Children linked to their parent after that run bypass both, so the
+     * counter column and sys_refindex are synced here. Without the sys_refindex rows the workspace
+     * dependency resolver does not see the children, and publishing the parent leaves them behind.
+     *
+     * @param int $uid live uid, or the uid of a record created in the workspace
+     * @param array<string, int> $childCounts fieldName => number of children
+     */
+    protected function syncInlineParentBookkeeping(string $table, int $uid, array $childCounts): void
+    {
+        $workspace = (int)($GLOBALS['BE_USER']->workspace ?? 0);
+        if ($workspace > 0) {
+            $version = BackendUtility::getWorkspaceVersionOfRecord($workspace, $table, $uid, 'uid');
+            if (is_array($version)) {
+                $uid = (int)$version['uid'];
+            } elseif ((int)(BackendUtility::getRecord($table, $uid, 't3ver_wsid')['t3ver_wsid'] ?? 0) !== $workspace) {
+                // A live row without a workspace version: never write live data.
+                return;
+            }
+        }
+
+        GeneralUtility::makeInstance(ConnectionPool::class)
+            ->getConnectionForTable($table)
+            ->update($table, $childCounts, ['uid' => $uid]);
+
+        // No public per-record API exists; this is what the referenceindex:update command uses.
+        GeneralUtility::makeInstance(ReferenceIndex::class)
+            ->updateRefIndexTable($table, $uid, false, $workspace);
     }
 
     /**
@@ -1969,6 +2893,7 @@ class WriteTableTool extends AbstractRecordTool
                         'foreignField' => $config['foreign_field'],
                         'parentTable' => $table,
                         'parentKey' => $recordKey,
+                        'parentField' => $fieldName,
                     ];
                 }
             }
@@ -2317,14 +3242,18 @@ class WriteTableTool extends AbstractRecordTool
             BackendUtility::workspaceOL($table, $record);
         }
 
+        // A record the user may not read is refused before anything about its fields
+        // is checked: the field checks depend on the record's type and page, so their
+        // error messages would otherwise reveal details of a record outside the mounts.
+        if (!is_array($record) || !GeneralUtility::makeInstance(PageAccessService::class)->isRecordReadable($table, $record)) {
+            throw new ValidationException(["Record {$uid} not found in table '{$table}'"]);
+        }
+
         // Field access depends on the page and record type (TCEFORM disabled per type),
         // resolved the same way as in validateRecordData(): a page record is its own
         // TSconfig context, any other record the page it lives on.
-        $recordType = is_array($record) ? $this->resolveRecordType($table, [], $record) : '';
-        $tsConfigPid = null;
-        if (is_array($record)) {
-            $tsConfigPid = $table === 'pages' ? $uid : (int)($record['pid'] ?? 0);
-        }
+        $recordType = $this->resolveRecordType($table, [], $record);
+        $tsConfigPid = $table === 'pages' ? $uid : (int)($record['pid'] ?? 0);
 
         // Validate all fields exist, are accessible, and are string-type before touching
         // the field values. Field access MUST be checked before any value is compared to
@@ -2335,17 +3264,14 @@ class WriteTableTool extends AbstractRecordTool
             if (!$fieldConfig) {
                 throw new ValidationException(["search_replace field '{$fieldName}' does not exist in table '{$table}'"]);
             }
-            if (!$this->tableAccessService->canAccessField($table, $fieldName, $recordType, $tsConfigPid)) {
-                throw new ValidationException(["Field '{$fieldName}' is not accessible"]);
+            $denialReason = $this->tableAccessService->getFieldAccessDenialReason($table, $fieldName, $recordType, $tsConfigPid);
+            if ($denialReason !== null) {
+                throw new ValidationException([$this->formatFieldNotAccessible($fieldName, $denialReason)]);
             }
             $fieldType = $fieldConfig['config']['type'] ?? '';
             if (!in_array($fieldType, $stringFieldTypes, true)) {
                 throw new ValidationException(["search_replace is not supported for field '{$fieldName}' (type: {$fieldType}). Only string fields (text, input, etc.) are supported."]);
             }
-        }
-
-        if (!is_array($record)) {
-            throw new ValidationException(["Record {$uid} not found in table '{$table}'"]);
         }
 
         $resolved = [];
@@ -2731,15 +3657,22 @@ class WriteTableTool extends AbstractRecordTool
      * array in the dataMap. DataMapProcessor's DataMapItem::buildState() reads the
      * persisted l10n_state JSON from the database first, then merges incoming array
      * values on top (see DataMapItem::buildState step 4).
+     *
+     * Inline and file fields have already been taken out of $data at this point
+     * (they are written through a separate datamap), so the caller passes their
+     * names in $inlineFieldNames. Their override has to travel with the parent's
+     * field datamap, which runs before the children are processed.
+     *
+     * @param list<string> $inlineFieldNames
      */
-    protected function ensureL10nStateForTranslation(string $table, int $uid, array $data): array
+    protected function ensureL10nStateForTranslation(string $table, int $uid, array $data, array $inlineFieldNames): array
     {
         $translationParentField = $this->tableAccessService->getTranslationParentFieldName($table);
         if (!$translationParentField) {
             return $data;
         }
 
-        // $uid is already the workspace UID (resolved by the caller)
+        // $uid is the live UID; the translation parent is the same in the workspace version
         $record = BackendUtility::getRecord($table, $uid, $translationParentField);
         if (!$record || empty($record[$translationParentField])) {
             // Not a translation — nothing to do
@@ -2749,7 +3682,7 @@ class WriteTableTool extends AbstractRecordTool
         $columns = $GLOBALS['TCA'][$table]['columns'] ?? [];
         $l10nStateOverrides = [];
 
-        foreach ($data as $fieldName => $_value) {
+        foreach ([...array_keys($data), ...$inlineFieldNames] as $fieldName) {
             $behaviour = $columns[$fieldName]['config']['behaviour'] ?? [];
             if (!empty($behaviour['allowLanguageSynchronization'])) {
                 $l10nStateOverrides[$fieldName] = 'custom';
@@ -2824,17 +3757,18 @@ class WriteTableTool extends AbstractRecordTool
     {
         $pending = $this->pendingNestedForeignFields;
         $this->pendingNestedForeignFields = [];
+        $childrenByParent = [];
 
         foreach ($pending as $link) {
             $childUid = $this->resolveWrittenUid($dataHandler, $link['key']);
-            $parentUid = $this->resolveWrittenUid($dataHandler, $link['parentKey']);
+            $parentRecordUid = $this->resolveWrittenUid($dataHandler, $link['parentKey']);
 
-            if ($childUid === null || $parentUid === null) {
+            if ($childUid === null || $parentRecordUid === null) {
                 continue;
             }
 
             // Point at the live uid the way the top level does, so workspace overlays resolve.
-            $parentUid = $this->getLiveUid($link['parentTable'], $parentUid);
+            $parentUid = $this->getLiveUid($link['parentTable'], $parentRecordUid);
 
             GeneralUtility::makeInstance(ConnectionPool::class)
                 ->getConnectionForTable($link['table'])
@@ -2843,6 +3777,14 @@ class WriteTableTool extends AbstractRecordTool
                     [$link['foreignField'] => $parentUid],
                     ['uid' => $childUid]
                 );
+
+            $childrenByParent[$link['parentTable']][$parentUid][$link['parentField']][$childUid] = true;
+        }
+
+        foreach ($childrenByParent as $parentTable => $parents) {
+            foreach ($parents as $parentUid => $fields) {
+                $this->syncInlineParentBookkeeping($parentTable, $parentUid, array_map('count', $fields));
+            }
         }
     }
 
@@ -2939,6 +3881,22 @@ class WriteTableTool extends AbstractRecordTool
         $data[$languageField] = 0;
 
         return $data;
+    }
+
+    /**
+     * Never fall back to live: when no workspace could be selected or created,
+     * DataHandler would write straight to live for every user that keeps the
+     * core "live editing" permission.
+     *
+     * @return string|null Error message if no workspace is active, null otherwise
+     */
+    protected function getMissingWorkspaceError(string $table): ?string
+    {
+        if (!$this->isTableWorkspaceCapable($table) || (int)($GLOBALS['BE_USER']->workspace ?? 0) > 0) {
+            return null;
+        }
+        return 'Permission denied: no workspace is available for your account and changes are never written to live, '
+            . 'so the change was not saved. Ask an administrator to add you to a workspace.';
     }
 
     /**
