@@ -26,6 +26,8 @@ use Psr\Http\Message\UriInterface;
 use TYPO3\CMS\Core\Exception\Page\PageNotFoundException;
 use TYPO3\CMS\Core\Domain\Repository\PageRepository;
 use Hn\McpServer\MCP\Tool\Record\AbstractRecordTool;
+use Hn\McpServer\Service\DateTimeFieldService;
+use Hn\McpServer\Service\PageAccessService;
 use Hn\McpServer\Service\SiteInformationService;
 use Hn\McpServer\Service\LanguageService as McpLanguageService;
 use Hn\McpServer\Service\RecordUrlService;
@@ -156,6 +158,11 @@ class GetPageTool extends AbstractRecordTool
             if (!isset($params['language']) && !isset($params['languageId'])) {
                 $languageId = (int)$translatedPage['sys_language_uid'];
             }
+        }
+
+        // Same answer for missing pages and pages outside the user's DB mounts
+        if (!GeneralUtility::makeInstance(PageAccessService::class)->isPageReadable($uid)) {
+            throw new \InvalidArgumentException('Page not found or outside your page mounts: ' . $uid);
         }
 
         // Get page data (with language overlay if applicable)
@@ -398,14 +405,20 @@ class GetPageTool extends AbstractRecordTool
         // Always include hidden records (like the TYPO3 backend does)
         $queryBuilder = $this->createRecordQueryBuilder($table);
 
+        $restriction = GeneralUtility::makeInstance(PageAccessService::class)->buildRecordRestriction($queryBuilder, $table);
+
         // First, get the total count of records
         $countQueryBuilder = clone $queryBuilder;
-        $totalCount = $countQueryBuilder->count('*')
+        $countQuery = $countQueryBuilder->count('*')
             ->from($table)
             ->where(
                 $countQueryBuilder->expr()->eq('pid', $countQueryBuilder->createNamedParameter($pageId, ParameterType::INTEGER)),
                 ...$this->getLanguageViewConditions($countQueryBuilder, $table, $languageId)
-            )
+            );
+        if ($restriction !== null) {
+            $countQuery->andWhere($restriction);
+        }
+        $totalCount = $countQuery
             ->executeQuery()
             ->fetchOne();
 
@@ -416,6 +429,9 @@ class GetPageTool extends AbstractRecordTool
                 $queryBuilder->expr()->eq('pid', $queryBuilder->createNamedParameter($pageId, ParameterType::INTEGER)),
                 ...$this->getLanguageViewConditions($queryBuilder, $table, $languageId)
             );
+        if ($restriction !== null) {
+            $query->andWhere($restriction);
+        }
 
         // Limit to 20 records per table
         $query->setMaxResults(20);
@@ -671,8 +687,9 @@ class GetPageTool extends AbstractRecordTool
         $result .= "Parent Page (PID): " . $pageData['pid'] . "\n";
         $result .= "Doktype: " . $pageData['doktype'] . "\n";
         $result .= "Hidden: " . ($pageData['hidden'] ? 'Yes' : 'No') . "\n";
-        $result .= "Created: " . date('Y-m-d H:i:s', (int)$pageData['crdate']) . "\n";
-        $result .= "Last Modified: " . date('Y-m-d H:i:s', (int)$pageData['tstamp']) . "\n";
+        $dateTimeService = GeneralUtility::makeInstance(DateTimeFieldService::class);
+        $result .= "Created: " . $dateTimeService->formatTimestamp((int)$pageData['crdate']) . "\n";
+        $result .= "Last Modified: " . $dateTimeService->formatTimestamp((int)$pageData['tstamp']) . "\n";
         
         // Add language/translation information
         if ($languageId > 0) {
@@ -905,13 +922,21 @@ class GetPageTool extends AbstractRecordTool
         // prepend https:// so parse_url extracts the host correctly.
         // This handles cases like "www.example.com" or "www.example.com/about".
         if (!str_contains($url, '://') && !str_starts_with($url, '/')) {
-            foreach ($bases as $base) {
-                if ($base->getHost() !== '' && str_starts_with(strtolower($url), strtolower($base->getHost()))) {
+            $knownHosts = [
+                ...array_map(static fn(UriInterface $base): string => $base->getHost(), $bases),
+                ...$this->recordUrlService->getPublicHosts(),
+            ];
+            foreach ($knownHosts as $knownHost) {
+                if ($knownHost !== '' && str_starts_with(strtolower($url), strtolower($knownHost))) {
                     $url = 'https://' . $url;
                     break;
                 }
             }
         }
+
+        // URLs this server hands out may point where visitors see the site, e.g. the
+        // frontendBase of a decoupled frontend; resolve them on the TYPO3 site base
+        $url = $this->recordUrlService->mapPublicUrlToSiteUrl($url);
 
         $parsedUrl = parse_url($url);
         $host = isset($parsedUrl['host']) ? strtolower($parsedUrl['host']) : null;
