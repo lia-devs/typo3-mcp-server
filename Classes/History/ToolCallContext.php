@@ -11,8 +11,8 @@ use TYPO3\CMS\Core\SingletonInterface;
  * Knows whether an MCP tool call is running, so that DataHandler runs started
  * by the tool can be tagged in sys_history (see DataHandlerCorrelationHook).
  *
- * Every tool call gets its own correlation id: all history entries written by
- * one call share it and can be found with RecordHistory::findEventsForCorrelation().
+ * Every tool call gets its own correlation scope: all history entries written by
+ * one call share it, and the core treats them as one operation.
  */
 final class ToolCallContext implements SingletonInterface
 {
@@ -22,7 +22,7 @@ final class ToolCallContext implements SingletonInterface
     {
         if ($this->correlationId !== null) {
             throw new \LogicException(
-                'Tool call "' . $toolName . '" started while tool call ' . $this->correlationId . ' is still running',
+                'Tool call "' . $toolName . '" started while tool call ' . $this->correlationId->getScope() . ' is still running',
                 1796310001
             );
         }

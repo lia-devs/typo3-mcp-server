@@ -16,10 +16,10 @@ Every `sys_history` entry written during a tool call carries a correlation id in
 format `0400$<scope>:<subject>/<aspects>` (`TYPO3\CMS\Core\DataHandling\Model\CorrelationId`):
 
 ```
-0400$mcp:3f9a0c1d2e4b5a69/WriteTable
-     │   │                └ aspect: the tool name
-     │   └ subject: one id per tool call
-     └ scope: "mcp"
+0400$mcp-3f9a0c1d2e4b5a69:5d41402abc4b2a76b9719d911017c592/WriteTable
+     │                    │                                └ aspect: the tool name
+     │                    └ subject: md5(table:uid), filled in by the core per record
+     └ scope: "mcp-" + one id per tool call
 ```
 
 - `AbstractTool::execute()` enters `ToolCallContext` for the duration of the call; the
@@ -37,23 +37,29 @@ depending on this one.
 
 | Part | Guarantee |
 |---|---|
-| Scope `mcp` | Set on every history entry written during a tool call. |
-| Subject | Shared by all entries of one tool call: `RecordHistory::findEventsForCorrelation()` finds them. |
+| Scope prefix `mcp-` | Set on every history entry written during a tool call. Check with `str_starts_with()`, never compare the whole scope. |
+| Scope | Unique per tool call: all entries of one call share it, so the core treats the call as one operation. |
+| Subject | The core's: `md5(table:uid)` per record, as for any other change. |
 | Aspect (tool name) | Not guaranteed. Code that derives its own correlation id for a nested DataHandler replaces the aspects; EXT:redirects writes `redirects/slug` and `redirects/redirect` for slug updates and the redirects created for them. Show "MCP" without a tool name then. |
 
 Readers must not assume exactly one aspect.
 
-### Why the scope and not an aspect
+### Why a prefix in the scope
 
 The core uses the scope for the operation (a random value per outermost DataHandler run)
 and the subject for the record (`md5(table:uid)`, filled in by `RecordHistoryStore` when
 missing). Code that derives a correlation id keeps scope and subject and replaces the
 aspects (EXT:redirects, see above). A mark in the aspects would get lost exactly for slug
-changes and generated redirects. The hook does not replace an id that already has the scope
-`mcp`, so derived ids of nested runs are kept.
+changes and generated redirects, so the mark goes into the scope.
 
-Deviation from the core: all records of one tool call share the subject instead of one
-subject per record. No core code reads the subject per record.
+The scope has to stay unique per operation: since TYPO3 v15 the record history groups
+changes by scope and rolls back a whole operation at once (`findEventsForScope()`). A fixed
+scope `mcp` would make every change ever made through MCP one operation, and rolling it back
+would undo all of them. With one scope per tool call, rolling back an operation undoes
+exactly one tool call.
+
+The hook does not replace an id whose scope already starts with `mcp-`, so derived ids of
+nested runs are kept.
 
 ### Where the id can still get lost
 

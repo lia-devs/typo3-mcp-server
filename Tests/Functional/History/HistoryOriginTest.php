@@ -14,7 +14,7 @@ use TYPO3\CMS\Core\DataHandling\Model\CorrelationId;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 
 /**
- * Changes made through MCP are marked in sys_history.correlation_id with the scope "mcp"
+ * Changes made through MCP are marked in sys_history.correlation_id with a scope "mcp-<tool call>"
  * (see McpCorrelationId), so the backend can show them as made "via MCP".
  */
 class HistoryOriginTest extends AbstractFunctionalTest
@@ -29,20 +29,21 @@ class HistoryOriginTest extends AbstractFunctionalTest
         $correlationIds = $this->fetchCorrelationIds();
         $this->assertNotEmpty($correlationIds);
         foreach ($correlationIds as $correlationId) {
-            $this->assertSame('mcp', $correlationId->getScope(), (string)$correlationId);
-            $this->assertMatchesRegularExpression('/^[0-9a-f]{16}$/', (string)$correlationId->getSubject(), (string)$correlationId);
+            $this->assertMatchesRegularExpression('/^mcp-[0-9a-f]{16}$/', (string)$correlationId->getScope(), (string)$correlationId);
+            $this->assertMatchesRegularExpression('/^[0-9a-f]{32}$/', (string)$correlationId->getSubject(), 'The core fills in md5(table:uid)');
             $this->assertSame(['WriteTable'], $correlationId->getAspects(), (string)$correlationId);
         }
-        $this->assertCount(1, array_unique(array_map(strval(...), $correlationIds)), 'One tool call shares one correlation id');
+        $this->assertCount(1, array_unique(array_map(static fn(CorrelationId $correlationId): ?string => $correlationId->getScope(), $correlationIds)), 'One tool call is one operation');
     }
 
     #[Test]
-    public function separateToolCallsGetSeparateCorrelationIds(): void
+    public function separateToolCallsAreSeparateOperations(): void
     {
         $this->updateThroughMcp('First');
         $this->updateThroughMcp('Second');
 
-        $this->assertCount(2, array_unique(array_map(strval(...), $this->fetchCorrelationIds())));
+        $scopes = array_map(static fn(CorrelationId $correlationId): ?string => $correlationId->getScope(), $this->fetchCorrelationIds());
+        $this->assertCount(2, array_unique($scopes));
     }
 
     #[Test]
@@ -53,8 +54,8 @@ class HistoryOriginTest extends AbstractFunctionalTest
         $this->updateWithDataHandler('Through the backend');
 
         $scopes = array_map(static fn(CorrelationId $correlationId): ?string => $correlationId->getScope(), $this->fetchCorrelationIds());
-        $this->assertSame('mcp', $scopes[0]);
-        $this->assertCount(1, array_filter($scopes, static fn(?string $scope): bool => $scope !== 'mcp'), 'The backend write keeps its core correlation id');
+        $this->assertStringStartsWith('mcp-', (string)$scopes[0]);
+        $this->assertCount(1, array_filter($scopes, static fn(?string $scope): bool => !str_starts_with((string)$scope, 'mcp-')), 'The backend write keeps its core correlation id');
     }
 
     /**
@@ -69,7 +70,7 @@ class HistoryOriginTest extends AbstractFunctionalTest
         $toolCallContext = GeneralUtility::makeInstance(ToolCallContext::class);
         $toolCallContext->enter('WriteTable');
         try {
-            $derived = $toolCallContext->getCorrelationId()->withAspects('redirects', 'slug');
+            $derived = $toolCallContext->getCorrelationId()->withSubject(md5('tt_content:' . self::ELEMENT_UID))->withAspects('redirects', 'slug');
             $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
             $dataHandler->start(['tt_content' => [self::ELEMENT_UID => ['header' => 'Nested']]], []);
             $dataHandler->setCorrelationId($derived);
