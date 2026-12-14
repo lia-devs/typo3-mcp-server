@@ -10,7 +10,7 @@ if (!\TYPO3\CMS\Core\Core\Environment::isComposerMode() && file_exists($bundledA
     require_once $bundledAutoloader;
 }
 
-// Tag changes made through MCP in sys_history (correlation id 0400$mcp:<tool call>/<tool name>)
+// Tag changes made through MCP in sys_history (correlation scope mcp-<tool call>, see McpCorrelationId)
 $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass']['mcp_server_history_origin']
     = \Hn\McpServer\History\DataHandlerCorrelationHook::class;
 $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass']['mcp_server_history_origin']
